@@ -1,8 +1,3 @@
-/*
- * FPS PS2 v5 CS 1.6 EDITION - SINGLE FILE main.c (PS2 fisica 32 MB RAM / PCSX2)
- * ps2dev puro: gsKit + dmaKit + libpad. Sin malloc, 60 FPS.
- * Carga dinamica estatica de ak47.obj y ak47.mtl sueltos en la misma carpeta del .elf.
- */
 #include <tamtypes.h>
 #include <kernel.h>
 #include <sifrpc.h>
@@ -46,7 +41,6 @@
 #define MAX_OBJ_MATS 32
 #define MAX_VM_TRI 4096
 #define MAX_ENEMY_FACES 160
-#define NBOX_OF(arr) ((int)(sizeof(arr) / sizeof((arr)[0])))
 
 typedef struct { float x, y, z; } V3;
 typedef struct { char name[48]; unsigned char cr, cg, cb; } ObjMat;
@@ -148,23 +142,23 @@ static V3 rot_euler(V3 p, float rx, float ry, float rz) {
 }
 
 static void extract_base_dir(const char *argv0) {
-    g_base_dir[0] = '\0';
-    if (!argv0 || !argv0[0]) return;
+    *g_base_dir = '\0';
+    if (!argv0 || !(*argv0)) return;
     strncpy(g_base_dir, argv0, sizeof(g_base_dir) - 1);
-    g_base_dir[sizeof(g_base_dir) - 1] = '\0';
+    *(g_base_dir + sizeof(g_base_dir) - 1) = '\0';
     char *cut = strrchr(g_base_dir, '/');
     char *bs = strrchr(g_base_dir, '\\');
     char *col = strrchr(g_base_dir, ':');
     if (bs && (!cut || bs > cut)) cut = bs;
     if (col && (!cut || col > cut)) cut = col;
     if (cut) *(cut + 1) = '\0';
-    else g_base_dir[0] = '\0';
+    else *g_base_dir = '\0';
 }
 
 static FILE *open_asset_file(const char *filename) {
     char path[320];
     FILE *f = NULL;
-    if (g_base_dir[0] != '\0') {
+    if (*g_base_dir != '\0') {
         snprintf(path, sizeof(path), "%s%s", g_base_dir, filename);
         if ((f = fopen(path, "rb")) != NULL) return f;
     }
@@ -199,7 +193,7 @@ static void load_mtl_file(const char *filename) {
                 size_t len = strcspn(name, " \t\r\n");
                 if (len >= sizeof(g_obj_mats[cur].name)) len = sizeof(g_obj_mats[cur].name) - 1;
                 memcpy(g_obj_mats[cur].name, name, len);
-                g_obj_mats[cur].name[len] = '\0';
+                *(g_obj_mats[cur].name + len) = '\0';
                 g_obj_mats[cur].cr = 115; g_obj_mats[cur].cg = 118; g_obj_mats[cur].cb = 124;
             } else cur = -1;
         } else if (strncmp(p, "Kd ", 3) == 0 && cur >= 0) {
@@ -256,7 +250,7 @@ static void load_ak47_obj_mtl(void) {
             while (*m == ' ' || *m == '\t') m++;
             size_t len = strcspn(m, " \t\r\n");
             if (len > 0 && len < sizeof(mtlname)) {
-                memcpy(mtlname, m, len); mtlname[len] = '\0';
+                memcpy(mtlname, m, len); *(mtlname + len) = '\0';
                 load_mtl_file(mtlname);
             }
         } else if (strncmp(p, "usemtl ", 7) == 0) {
@@ -264,4 +258,9 @@ static void load_ak47_obj_mtl(void) {
             while (*m == ' ' || *m == '\t') m++;
             size_t len = strcspn(m, " \t\r\n");
             if (len >= sizeof(mname)) len = sizeof(mname) - 1;
-            memcpy(mname, m, len); mname[len] = '\0';
+            memcpy(mname, m, len); *(mname + len) = '\0';
+            active_mat = find_material(mname);
+        } else if (*p == 'v' && (*(p + 1) == ' ' || *(p + 1) == '\t')) {
+            if (g_obj_nverts < MAX_OBJ_VERTS) {
+                float x, y, z;
+                if (sscanf(p + 2, "%f %f %f", &x, &y, &z) == 3) {
