@@ -53,7 +53,7 @@ typedef struct { char name[48]; unsigned char cr, cg, cb; } ObjMat;
 typedef struct { V3 a, b, c; unsigned char cr, cg, cb; } ObjTri;
 typedef struct { float x0, y0, z0, x1, y1, z1; unsigned char cr, cg, cb; } WeaponBox;
 typedef struct { V3 a, b, c; float depth; u64 color; unsigned char edges; } SortedTri;
-typedef struct { V3 v[4]; float depth; u64 color; unsigned char edges; } WorldFace;
+typedef struct { V3 v0, v1, v2, v3; float depth; u64 color; unsigned char edges; } WorldFace;
 typedef struct { float x0, y0, z0, x1, y1, z1; unsigned char cr, cg, cb, is_head, group; } EnemyPart;
 typedef struct {
     float x, z, yaw;
@@ -102,7 +102,7 @@ static float tracer_timer = 0.0f;
 static EnemyState g_enemy;
 static u32 g_rng = 0x1337C516u;
 
-static const WeaponBox g_ak_fallback[] = {
+static const WeaponBox g_ak_fallback[5] = {
     { -0.022f, -0.035f, -0.22f,  0.022f,  0.035f,  0.08f,  45,  48,  52 },
     { -0.018f, -0.028f,  0.08f,  0.018f,  0.026f,  0.28f, 138,  82,  42 },
     { -0.014f, -0.140f, -0.02f,  0.014f, -0.035f,  0.05f, 165,  95,  45 },
@@ -110,7 +110,7 @@ static const WeaponBox g_ak_fallback[] = {
     { -0.020f, -0.045f, -0.44f,  0.020f,  0.020f, -0.22f, 138,  82,  42 }
 };
 
-static const EnemyPart g_enemy_parts[] = {
+static const EnemyPart g_enemy_parts[7] = {
     { -0.22f, 0.85f, -0.13f,  0.22f, 1.48f,  0.13f,  62,  82, 110, 0, 0 },
     { -0.13f, 1.50f, -0.13f,  0.13f, 1.78f,  0.13f, 215, 175, 145, 1, 1 },
     { -0.14f, 1.66f, -0.14f,  0.14f, 1.80f,  0.14f,  48,  62,  46, 1, 1 },
@@ -221,6 +221,23 @@ static int parse_face_vert_idx(const char *tok) {
     return (idx < 0 || idx >= g_obj_nverts) ? -1 : idx;
 }
 
+static void expand_bounds(V3 p, float *minx, float *miny, float *minz, float *maxx, float *maxy, float *maxz) {
+    if (p.x < *minx) *minx = p.x;
+    if (p.y < *miny) *miny = p.y;
+    if (p.z < *minz) *minz = p.z;
+    if (p.x > *maxx) *maxx = p.x;
+    if (p.y > *maxy) *maxy = p.y;
+    if (p.z > *maxz) *maxz = p.z;
+}
+
+static void normalize_pt(V3 *p, float cx, float cy, float cz, float scale, int align_x_to_z) {
+    float px = (p->x - cx) * scale;
+    float py = (p->y - cy) * scale;
+    float pz = (p->z - cz) * scale;
+    if (align_x_to_z) { p->x = -pz; p->y = py; p->z = px; }
+    else { p->x = px; p->y = py; p->z = pz; }
+}
+
 static void load_ak47_obj_mtl(void) {
     g_obj_nverts = 0; g_obj_nmats = 0; g_ak_ntris = 0; g_ak_loaded = 0;
     load_mtl_file("ak47.mtl");
@@ -248,17 +265,3 @@ static void load_ak47_obj_mtl(void) {
             size_t len = strcspn(m, " \t\r\n");
             if (len >= sizeof(mname)) len = sizeof(mname) - 1;
             memcpy(mname, m, len); mname[len] = '\0';
-            active_mat = find_material(mname);
-        } else if (p[0] == 'v' && (p[1] == ' ' || p[1] == '\t')) {
-            if (g_obj_nverts < MAX_OBJ_VERTS) {
-                float x, y, z;
-                if (sscanf(p + 2, "%f %f %f", &x, &y, &z) == 3) {
-                    g_obj_verts[g_obj_nverts].x = x;
-                    g_obj_verts[g_obj_nverts].y = y;
-                    g_obj_verts[g_obj_nverts].z = z;
-                    g_obj_nverts++;
-                }
-            }
-        } else if (p[0] == 'f' && (p[1] == ' ' || p[1] == '\t')) {
-            int fidx[16], fcount = 0;
-            char *tok = strtok(p + 2, " \t\r\n");
