@@ -113,7 +113,6 @@ static const EnemyPart g_enemy_parts[7] = {
     { -0.34f, 0.92f, -0.08f, -0.22f, 1.45f,  0.08f,  62,  82, 110, 0, 4 },
     {  0.22f, 0.92f, -0.08f,  0.34f, 1.45f,  0.08f,  62,  82, 110, 0, 5 }
 };
-
 static inline float clampf(float v, float lo, float hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
 static inline unsigned char clamp_u8(int v) { return (unsigned char)((v < 0) ? 0 : ((v > 255) ? 255 : v)); }
 
@@ -264,3 +263,271 @@ static void load_ak47_obj_mtl(void) {
             if (g_obj_nverts < MAX_OBJ_VERTS) {
                 float x, y, z;
                 if (sscanf(p + 2, "%f %f %f", &x, &y, &z) == 3) {
+                    g_obj_verts[g_obj_nverts].x = x;
+                    g_obj_verts[g_obj_nverts].y = y;
+                    g_obj_verts[g_obj_nverts].z = z;
+                    g_obj_nverts++;
+                }
+            }
+        } else if (*p == 'f' && (*(p + 1) == ' ' || *(p + 1) == '\t')) {
+            int fidx[16], fcount = 0;
+            char *tok = strtok(p + 2, " \t\r\n");
+            while (tok && fcount < 16) {
+                int vi = parse_face_vert_idx(tok);
+                if (vi >= 0) *(fidx + fcount++) = vi;
+                tok = strtok(NULL, " \t\r\n");
+            }
+            unsigned char mr = 128, mg = 115, mb = 98;
+            if (active_mat >= 0) {
+                mr = g_obj_mats[active_mat].cr;
+                mg = g_obj_mats[active_mat].cg;
+                mb = g_obj_mats[active_mat].cb;
+            }
+            for (int k = 1; k + 1 < fcount; k++) {
+                if (g_ak_ntris >= MAX_OBJ_TRIS) break;
+                ObjTri *t = &g_ak_tris[g_ak_ntris++];
+                t->a = g_obj_verts[*fidx];
+                t->b = g_obj_verts[*(fidx + k)];
+                t->c = g_obj_verts[*(fidx + k + 1)];
+                V3 n = v3_norm(v3_cross(v3_sub(t->b, t->a), v3_sub(t->c, t->a)));
+                float light = 0.62f + 0.38f * clampf(n.y * 0.7f + n.x * 0.4f - n.z * 0.3f, -0.5f, 1.0f);
+                t->cr = clamp_u8((int)((float)mr * light));
+                t->cg = clamp_u8((int)((float)mg * light));
+                t->cb = clamp_u8((int)((float)mb * light));
+            }
+        }
+    }
+    fclose(f);
+    if (g_ak_ntris <= 0) return;
+
+    float minx = 1e9f, miny = 1e9f, minz = 1e9f, maxx = -1e9f, maxy = -1e9f, maxz = -1e9f;
+    for (int i = 0; i < g_ak_ntris; i++) {
+        expand_bounds(g_ak_tris[i].a, &minx, &miny, &minz, &maxx, &maxy, &maxz);
+        expand_bounds(g_ak_tris[i].b, &minx, &miny, &minz, &maxx, &maxy, &maxz);
+        expand_bounds(g_ak_tris[i].c, &minx, &miny, &minz, &maxx, &maxy, &maxz);
+    }
+    float dx = maxx - minx, dy = maxy - miny, dz = maxz - minz;
+    float max_dim = (dx > dy) ? dx : dy;
+    if (dz > max_dim) max_dim = dz;
+    if (max_dim < 1e-5f) max_dim = 1.0f;
+
+    float scale = 0.78f / max_dim;
+    float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy), cz = 0.5f * (minz + maxz);
+    int align_x_to_z = (dx > dz * 1.35f) ? 1 : 0;
+
+    for (int i = 0; i < g_ak_ntris; i++) {
+        normalize_pt(&g_ak_tris[i].a, cx, cy, cz, scale, align_x_to_z);
+        normalize_pt(&g_ak_tris[i].b, cx, cy, cz, scale, align_x_to_z);
+        normalize_pt(&g_ak_tris[i].c, cx, cy, cz, scale, align_x_to_z);
+    }
+    g_ak_loaded = 1;
+}
+static u64 make_rgba(unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+    return GS_SETREG_RGBAQ(r, g, b, a, 0x00);
+}
+
+static u64 apply_fog_color(unsigned char r, unsigned char g, unsigned char b, float dist) {
+    if (dist <= FOG_START) return make_rgba(r, g, b, 0x80);
+    float t = clampf((dist - FOG_START) / (FOG_FAR - FOG_START), 0.0f, 1.0f);
+    return make_rgba((unsigned char)(r * (1.0f - t) + SKY_R * t),
+                     (unsigned char)(g * (1.0f - t) + SKY_G * t),
+                     (unsigned char)(b * (1.0f - t) + SKY_B * t), 0x80);
+}
+
+static V3 world_to_view(V3 p) {
+    float dx = p.x - cam_x, dy = p.y - cam_y, dz = p.z - cam_z;
+    float rx = dx * cos_y - dz * sin_y, rz = dx * sin_y + dz * cos_y;
+    V3 v = { rx, dy * cos_p - rz * sin_p, dy * sin_p + rz * cos_p };
+    return v;
+}
+
+static int project_pt(V3 v, float near_z, float *sx, float *sy) {
+    if (v.z <= near_z) return 0;
+    float inv = focal / v.z;
+    *sx = (float)gs->Width * 0.5f + v.x * inv;
+    *sy = (float)gs->Height * 0.5f - v.y * inv;
+    return 1;
+}
+
+static void draw_line_2d(float x0, float y0, float x1, float y1, int z, u64 col) {
+    if (x0 < -400.0f || x0 > 1200.0f || x1 < -400.0f || x1 > 1200.0f) return;
+    if (y0 < -400.0f || y0 > 1000.0f || y1 < -400.0f || y1 > 1000.0f) return;
+    gsKit_prim_line(gs, x0, y0, x1, y1, z, col);
+}
+
+static void draw_tri_3d(V3 a, V3 b, V3 c, float near_z, int zbuf, u64 col, unsigned char edges) {
+    float x0, y0, x1, y1, x2, y2;
+    if (!project_pt(a, near_z, &x0, &y0) || !project_pt(b, near_z, &x1, &y1) || !project_pt(c, near_z, &x2, &y2)) return;
+    if (g_mode != RENDER_WIREFRAME) gsKit_prim_triangle(gs, x0, y0, x1, y1, x2, y2, zbuf, col);
+    if (g_mode == RENDER_WIREFRAME || (g_mode == RENDER_XRAY && edges)) {
+        u64 ecol = (g_mode == RENDER_WIREFRAME) ? make_rgba(80, 255, 140, 0x80) : make_rgba(20, 30, 25, 0x80);
+        draw_line_2d(x0, y0, x1, y1, zbuf + 1, ecol);
+        draw_line_2d(x1, y1, x2, y2, zbuf + 1, ecol);
+        draw_line_2d(x2, y2, x0, y0, zbuf + 1, ecol);
+    }
+}
+
+static void sort_tris(SortedTri *arr, int n) {
+    for (int gap = n / 2; gap > 0; gap /= 2) {
+        for (int i = gap; i < n; i++) {
+            SortedTri tmp = arr[i];
+            int j = i;
+            while (j >= gap && arr[j - gap].depth < tmp.depth) { arr[j] = arr[j - gap]; j -= gap; }
+            arr[j] = tmp;
+        }
+    }
+}
+
+static void render_flat_ground(void) {
+    float step = (ARENA * 2.0f) / (float)GROUND_CELLS;
+    for (int gz = 0; gz < GROUND_CELLS; gz++) {
+        float z0 = -ARENA + (float)gz * step, z1 = z0 + step;
+        for (int gx = 0; gx < GROUND_CELLS; gx++) {
+            float x0 = -ARENA + (float)gx * step, x1 = x0 + step;
+            V3 v0 = world_to_view((V3){ x0, 0.0f, z0 }), v1 = world_to_view((V3){ x1, 0.0f, z0 });
+            V3 v2 = world_to_view((V3){ x1, 0.0f, z1 }), v3 = world_to_view((V3){ x0, 0.0f, z1 });
+            if (v0.z <= NEAR_Z && v1.z <= NEAR_Z && v2.z <= NEAR_Z && v3.z <= NEAR_Z) continue;
+            float cx = 0.5f * (x0 + x1) - cam_x, cz = 0.5f * (z0 + z1) - cam_z;
+            int chk = ((gx + gz) & 1);
+            u64 col = apply_fog_color(chk ? GROUND_R : GROUND_R - 8, chk ? GROUND_G : GROUND_G - 10, chk ? GROUND_B : GROUND_B - 8, sqrtf(cx * cx + cz * cz));
+            draw_tri_3d(v0, v1, v2, NEAR_Z, 1, col, 1);
+            draw_tri_3d(v0, v2, v3, NEAR_Z, 1, col, 1);
+        }
+    }
+}
+
+static void push_vm_tri(V3 a, V3 b, V3 c, u64 col, unsigned char edges, int *count) {
+    if (*count >= MAX_VM_TRI) return;
+    SortedTri *st = &g_vm_sorted[(*count)++];
+    st->a = a; st->b = b; st->c = c;
+    st->depth = (a.z + b.z + c.z) * 0.3333f;
+    st->color = col; st->edges = edges;
+}
+
+static V3 xform_box_pt(float x, float y, float z, V3 pos, V3 rot) {
+    V3 p = { x, y, z };
+    V3 r = rot_euler(p, rot.x, rot.y, rot.z);
+    r.x += pos.x; r.y += pos.y; r.z += pos.z;
+    return r;
+}
+
+static void add_box_to_vm(const WeaponBox *bx, V3 pos, V3 rot, int *count) {
+    V3 c0 = xform_box_pt(bx->x0, bx->y0, bx->z0, pos, rot);
+    V3 c1 = xform_box_pt(bx->x1, bx->y0, bx->z0, pos, rot);
+    V3 c2 = xform_box_pt(bx->x1, bx->y1, bx->z0, pos, rot);
+    V3 c3 = xform_box_pt(bx->x0, bx->y1, bx->z0, pos, rot);
+    V3 c4 = xform_box_pt(bx->x0, bx->y0, bx->z1, pos, rot);
+    V3 c5 = xform_box_pt(bx->x1, bx->y0, bx->z1, pos, rot);
+    V3 c6 = xform_box_pt(bx->x1, bx->y1, bx->z1, pos, rot);
+    V3 c7 = xform_box_pt(bx->x0, bx->y1, bx->z1, pos, rot);
+    u64 col = make_rgba(bx->cr, bx->cg, bx->cb, 0x80);
+    push_vm_tri(c0, c1, c2, col, 1, count); push_vm_tri(c0, c2, c3, col, 1, count);
+    push_vm_tri(c5, c4, c7, col, 1, count); push_vm_tri(c5, c7, c6, col, 1, count);
+    push_vm_tri(c4, c0, c3, col, 1, count); push_vm_tri(c4, c3, c7, col, 1, count);
+    push_vm_tri(c1, c5, c6, col, 1, count); push_vm_tri(c1, c6, c2, col, 1, count);
+    push_vm_tri(c3, c2, c6, col, 1, count); push_vm_tri(c3, c6, c7, col, 1, count);
+    push_vm_tri(c4, c5, c1, col, 1, count); push_vm_tri(c4, c1, c0, col, 1, count);
+}
+
+static void render_viewmodel_ak47(void) {
+    float bob_x = sinf(move_time * 8.0f) * 0.008f * clampf(move_spd / MAX_SPD, 0.0f, 1.0f);
+    float bob_y = fabsf(cosf(move_time * 8.0f)) * 0.007f * clampf(move_spd / MAX_SPD, 0.0f, 1.0f);
+    V3 vm_pos = { 0.18f + bob_x, -0.17f - bob_y - w_equip * 0.25f, 0.44f - recoil_kick * 0.055f };
+    V3 vm_rot = { -recoil_kick * 0.18f, 0.03f, 0.0f };
+
+    if (w_anim == ANIM_RELOAD) {
+        float t = sinf((w_time / w_dur) * 3.14159f);
+        vm_rot.z += t * 0.55f; vm_rot.x -= t * 0.35f; vm_pos.y -= t * 0.06f;
+    } else if (w_anim == ANIM_INSPECT) {
+        float t = sinf((w_time / w_dur) * 3.14159f);
+        vm_rot.y += t * 0.85f; vm_rot.z -= t * 0.40f;
+    }
+
+    int count = 0;
+    if (g_ak_loaded && g_ak_ntris > 0) {
+        for (int i = 0; i < g_ak_ntris; i++) {
+            if (count >= MAX_VM_TRI) break;
+            V3 a = rot_euler(g_ak_tris[i].a, vm_rot.x, vm_rot.y, vm_rot.z);
+            V3 b = rot_euler(g_ak_tris[i].b, vm_rot.x, vm_rot.y, vm_rot.z);
+            V3 c = rot_euler(g_ak_tris[i].c, vm_rot.x, vm_rot.y, vm_rot.z);
+            a.x += vm_pos.x; a.y += vm_pos.y; a.z += vm_pos.z;
+            b.x += vm_pos.x; b.y += vm_pos.y; b.z += vm_pos.z;
+            c.x += vm_pos.x; c.y += vm_pos.y; c.z += vm_pos.z;
+            if (a.z <= VM_NEAR_Z && b.z <= VM_NEAR_Z && c.z <= VM_NEAR_Z) continue;
+            push_vm_tri(a, b, c, make_rgba(g_ak_tris[i].cr, g_ak_tris[i].cg, g_ak_tris[i].cb, 0x80), 0, &count);
+        }
+    } else {
+        for (int i = 0; i < 5; i++) add_box_to_vm(&g_ak_fallback[i], vm_pos, vm_rot, &count);
+    }
+
+    sort_tris(g_vm_sorted, count);
+    for (int i = 0; i < count; i++) {
+        draw_tri_3d(g_vm_sorted[i].a, g_vm_sorted[i].b, g_vm_sorted[i].c, VM_NEAR_Z, 200, g_vm_sorted[i].color, g_vm_sorted[i].edges);
+    }
+
+    if (muzzle_flash > 0.0f) {
+        float fx = (float)gs->Width * 0.5f + 85.0f, fy = (float)gs->Height * 0.5f + 42.0f, r = 18.0f * muzzle_flash;
+        u64 fcol = make_rgba(255, 220, 90, 0x80);
+        gsKit_prim_triangle(gs, fx - r, fy, fx + r, fy, fx, fy - r * 1.4f, 210, fcol);
+        gsKit_prim_triangle(gs, fx - r, fy, fx + r, fy, fx, fy + r * 1.4f, 210, fcol);
+    }
+}
+
+static void reset_enemy(void) {
+    g_enemy.x = ENEMY_SPAWN_X; g_enemy.z = ENEMY_SPAWN_Z; g_enemy.yaw = 3.14159f;
+    g_enemy.hp = 100; g_enemy.alive = 1; g_enemy.respawn_timer = 0.0f;
+    g_enemy.hit_flash = 0.0f; g_enemy.strafe_phase = 0.0f; g_enemy.walk_phase = 0.0f;
+}
+
+static void update_enemy(void) {
+    if (!g_enemy.alive) {
+        g_enemy.respawn_timer -= DT;
+        if (g_enemy.respawn_timer <= 0.0f) reset_enemy();
+        return;
+    }
+    if (g_enemy.hit_flash > 0.0f) g_enemy.hit_flash = clampf(g_enemy.hit_flash - DT * 5.0f, 0.0f, 1.0f);
+    g_enemy.strafe_phase += DT * 1.6f; g_enemy.walk_phase += DT * 7.0f;
+    g_enemy.x = ENEMY_SPAWN_X + sinf(g_enemy.strafe_phase) * 4.5f;
+    g_enemy.yaw = atan2f(cam_x - g_enemy.x, cam_z - g_enemy.z);
+}
+
+static V3 enemy_pt_view(float lx, float ly, float lz, float cy, float sy) {
+    V3 w = { g_enemy.x + lx * cy + lz * sy, ly, g_enemy.z - lx * sy + lz * cy };
+    return world_to_view(w);
+}
+
+static void push_enemy_quad(V3 a, V3 b, V3 c, V3 d, u64 col) {
+    if (g_enemy_nfaces >= MAX_ENEMY_FACES) return;
+    WorldFace *wf = &g_enemy_faces[g_enemy_nfaces++];
+    wf->v0 = a; wf->v1 = b; wf->v2 = c; wf->v3 = d;
+    wf->depth = (a.z + b.z + c.z + d.z) * 0.25f;
+    wf->color = col; wf->edges = 1;
+}
+
+static void render_enemy(void) {
+    if (!g_enemy.alive) return;
+    g_enemy_nfaces = 0;
+    float cy = cosf(g_enemy.yaw), sy = sinf(g_enemy.yaw);
+    float leg_swing = sinf(g_enemy.walk_phase) * 0.14f;
+
+    for (int p = 0; p < 7; p++) {
+        const EnemyPart *ep = &g_enemy_parts[p];
+        float z_off = (ep->group == 2) ? leg_swing : ((ep->group == 3) ? -leg_swing : 0.0f);
+        V3 v0 = enemy_pt_view(ep->x0, ep->y0, ep->z0 + z_off, cy, sy);
+        V3 v1 = enemy_pt_view(ep->x1, ep->y0, ep->z0 + z_off, cy, sy);
+        V3 v2 = enemy_pt_view(ep->x1, ep->y1, ep->z0 + z_off, cy, sy);
+        V3 v3 = enemy_pt_view(ep->x0, ep->y1, ep->z0 + z_off, cy, sy);
+        V3 v4 = enemy_pt_view(ep->x0, ep->y0, ep->z1 + z_off, cy, sy);
+        V3 v5 = enemy_pt_view(ep->x1, ep->y0, ep->z1 + z_off, cy, sy);
+        V3 v6 = enemy_pt_view(ep->x1, ep->y1, ep->z1 + z_off, cy, sy);
+        V3 v7 = enemy_pt_view(ep->x0, ep->y1, ep->z1 + z_off, cy, sy);
+
+        unsigned char r = ep->cr, g = ep->cg, b = ep->cb;
+        if (g_enemy.hit_flash > 0.0f) {
+            r = clamp_u8((int)r + (int)(160.0f * g_enemy.hit_flash));
+            g = clamp_u8((int)g - (int)(50.0f * g_enemy.hit_flash));
+            b = clamp_u8((int)b - (int)(50.0f * g_enemy.hit_flash));
+        }
+        u64 col = make_rgba(r, g, b, 0x80);
+        push_enemy_quad(v0, v1, v2, v3, col);
+        push_enemy_quad(v5, v4, v7, v6, col);
