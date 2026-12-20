@@ -1,533 +1,1217 @@
-#include <tamtypes.h>
+/* ============================================================================
+ * CS 1.6 Surf Base - Pure PS2SDK (C99)
+ * Objetivo: PlayStation 2 fisica (USB / uLaunchELF -> cs16_surf.elf)
+ * Rendimiento: 60 FPS clavados (NTSC 640x448 / PAL 640x512 auto-detectado)
+ *
+ * Incluye:
+ *  - Doble buffer GS (32-bit RGBA) + Z-Buffer 24-bit + paquetes DMA dobles
+ *  - Recorte near-plane real (evita triangulos rotos al pasar por rampas)
+ *  - Mapa Surf en el cielo: 10 rampas finas curvadas (Bezier) + deck + meta
+ *  - Motor real CS 1.6 / Half-Life (100 Hz fijo, PM_FlyMove 4 planos,
+ *    PM_StartGravity/FinishGravity, PM_AirAccelerate 100, sin demo/ejemplo)
+ *  - Cuchillo Karambit curvado estilo CS2 optimizado sin manos (~136 tris,
+ *    anillo trasero, mango ergonomico y hoja en garra azul acero)
+ *  - Animaciones suaves: idle/bob, lag/inclinacion surf, ataque (R1/Cuadrado),
+ *    giro en el anillo al inspeccionar (Triangulo/L1)
+ *  - DualShock 2 no-bloqueante (no se cuelga si falta o se desconecta el mando)
+ *  - Listo para reemplazar/agregar modelos .OBJ convertidos a arrays C luego
+ * ============================================================================ */
+
 #include <kernel.h>
 #include <sifrpc.h>
 #include <loadfile.h>
-#include <gsKit.h>
-#include <dmaKit.h>
-#include <libpad.h>
-#include <math.h>
-#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <math.h>
 
-#define NEAR_Z 0.12f
-#define VM_NEAR_Z 0.04f
-#define EYE_H 1.70f
-#define ARENA 220.0f
-#define GROUND_CELLS 10
-#define GRAVITY 22.0f
-#define JUMP_V 8.2f
-#define MAX_SPD 7.2f
-#define WALK_SPD 3.1f
-#define SPRINT_SPD 10.2f
-#define DT (1.0f / 60.0f)
+#include <tamtypes.h>
+#include <graph.h>
+#include <draw.h>
+#include <packet.h>
+#include <dma.h>
+#include <gif_tags.h>
+#include <gs_psm.h>
+#include <libpad.h>
 
-#define SKY_R 106
-#define SKY_G 190
-#define SKY_B 250
-#define GROUND_R 52
-#define GROUND_G 208
-#define GROUND_B 86
-#define FOG_START 62.0f
-#define FOG_FAR 215.0f
+#define PI_F        3.14159265f
+#define DEG2RAD(d)  ((d) * (PI_F / 180.0f))
 
-#define SPAWN_X 0.0f
-#define SPAWN_Z -14.0f
-#define ENEMY_SPAWN_X 0.0f
-#define ENEMY_SPAWN_Z 16.0f
+/* --- Configuracion de pantalla y clipping --- */
+static int SCREEN_W = 640;
+static int SCREEN_H = 448;
+static float HALF_W = 320.0f;
+static float HALF_H = 224.0f;
+static float OFF_X  = 2048.0f - 320.0f;
+static float OFF_Y  = 2048.0f - 224.0f;
+static float FOCAL  = 460.0f;
 
-#define MAX_OBJ_VERTS 4096
-#define MAX_OBJ_TRIS 4096
-#define MAX_OBJ_MATS 32
-#define MAX_VM_TRI 4096
-#define MAX_ENEMY_FACES 160
+#define NEAR_CLIP       0.12f
+#define FAR_CLIP        420.0f
+#define MAX_BATCH_TRIS  256
+#define MAX_WORLD_TRIS  2048
+#define PACKET_QWORDS   32768
 
-typedef struct { float x, y, z; } V3;
-typedef struct { char name[48]; unsigned char cr, cg, cb; } ObjMat;
-typedef struct { V3 a, b, c; unsigned char cr, cg, cb; } ObjTri;
-typedef struct { float x0, y0, z0, x1, y1, z1; unsigned char cr, cg, cb; } WeaponBox;
-typedef struct { V3 a, b, c; float depth; u64 color; unsigned char edges; } SortedTri;
-typedef struct { V3 v0, v1, v2, v3; float depth; u64 color; unsigned char edges; } WorldFace;
-typedef struct { float x0, y0, z0, x1, y1, z1; unsigned char cr, cg, cb, is_head, group; } EnemyPart;
+/* --- Registros hardware GS (especificacion fija de silicio PS2) --- */
+#define PS2_REG_PRIM    0x00ULL
+#define PS2_REG_RGBAQ   0x01ULL
+#define PS2_REG_XYZ2    0x05ULL
+#define PS2_REG_AD      0x0EULL
+#define PS2_REG_TEST_1  0x47ULL
+
+static inline u64 ps2_giftag(u32 nloop, u32 eop, u32 pre, u32 prim, u32 flg, u32 nreg) {
+    return ((u64)(nloop & 0x7FFF))
+         | ((u64)(eop & 1) << 15)
+         | ((u64)(pre & 1) << 46)
+         | ((u64)(prim & 0x7FF) << 47)
+         | ((u64)(flg & 3) << 58)
+         | ((u64)(nreg & 0xF) << 60);
+}
+
+static inline u64 ps2_prim(u32 type, u32 iip, u32 abe) {
+    return ((u64)(type & 7))
+         | ((u64)(iip & 1) << 3)
+         | ((u64)(abe & 1) << 6);
+}
+
+static inline u64 ps2_rgbaq(int r, int g, int b, int a) {
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    if (a < 0) a = 0;
+    if (a > 255) a = 255;
+    return ((u64)(u32)r)
+         | ((u64)(u32)g << 8)
+         | ((u64)(u32)b << 16)
+         | ((u64)(u32)a << 24)
+         | ((u64)0x3F800000ULL << 32); /* Q = 1.0f */
+}
+
+static inline u64 ps2_xyz2(float sx, float sy, u32 iz) {
+    int ix = (int)((sx + OFF_X) * 16.0f);
+    int iy = (int)((sy + OFF_Y) * 16.0f);
+    if (ix < 0) ix = 0;
+    if (ix > 65535) ix = 65535;
+    if (iy < 0) iy = 0;
+    if (iy > 65535) iy = 65535;
+    if (iz > 0x00FFFFFFU) iz = 0x00FFFFFFU;
+    return ((u64)(u32)ix)
+         | ((u64)(u32)iy << 16)
+         | ((u64)iz << 32);
+}
+
+static inline u64 ps2_test_z(u32 zte, u32 ztst) {
+    /* ZTST: 0=NEVER, 1=ALWAYS, 2=GEQUAL, 3=GREATER */
+    return ((u64)(zte & 1) << 16) | ((u64)(ztst & 3) << 17);
+}
+
+static inline qword_t *emit_test(qword_t *q, u32 zte, u32 ztst) {
+    q->dw[0] = ps2_giftag(1, 0, 0, 0, 0 /* PACKED */, 1);
+    q->dw[1] = PS2_REG_AD;
+    q++;
+    q->dw[0] = ps2_test_z(zte, ztst);
+    q->dw[1] = PS2_REG_TEST_1;
+    q++;
+    return q;
+}
+
+/* ============================================================================
+ * Matematica 3D ligera (sin dependencias externas, facil de portar a VU0 luego)
+ * ============================================================================ */
+typedef struct { float x, y, z; } Vec3;
+typedef struct { unsigned char r, g, b; } ColorRGB;
 typedef struct {
-    float x, z, yaw;
-    int hp, alive;
-    float respawn_timer, hit_flash, strafe_phase, walk_phase;
-    int kills, headshots;
-} EnemyState;
+    Vec3 v0, v1, v2;
+    ColorRGB c;
+    unsigned char emissive; /* 0 = iluminado por el sol, 1 = color plano brillante */
+} Tri3D;
 
-typedef enum { RENDER_XRAY = 0, RENDER_WIREFRAME = 1, RENDER_SOLID = 2 } RenderMode;
-typedef enum { ANIM_IDLE = 0, ANIM_INSPECT, ANIM_RELOAD } WeaponAnim;
+static inline Vec3 v3(float x, float y, float z) { Vec3 r = {x, y, z}; return r; }
+static inline Vec3 v3_add(Vec3 a, Vec3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
+static inline Vec3 v3_scale(Vec3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
+static inline float v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline Vec3 v3_cross(Vec3 a, Vec3 b) {
+    return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+static inline Vec3 v3_norm(Vec3 a) {
+    float l2 = v3_dot(a, a);
+    if (l2 < 1e-8f) return v3(0.0f, 1.0f, 0.0f);
+    float inv = 1.0f / sqrtf(l2);
+    return v3_scale(a, inv);
+}
+static inline Vec3 v3_rot_x(Vec3 v, float a) {
+    float c = cosf(a), s = sinf(a);
+    return v3(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
+}
+static inline Vec3 v3_rot_y(Vec3 v, float a) {
+    float c = cosf(a), s = sinf(a);
+    return v3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+static inline Vec3 v3_rot_z(Vec3 v, float a) {
+    float c = cosf(a), s = sinf(a);
+    return v3(v.x * c - v.y * s, v.x * s + v.y * c, v.z);
+}
+static inline float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
 
-static char padBuf[256] __attribute__((aligned(64)));
-static u32 prev_btns = 0;
-static GSGLOBAL *gs = NULL;
-static float base_focal = 360.0f, focal = 360.0f;
+/* ============================================================================
+ * Buffer por lotes de triangulos para envio rapido por DMA/GIF
+ * ============================================================================ */
+typedef struct {
+    float sx, sy;
+    u32   iz;
+    int   r, g, b, a;
+} ScreenVert;
 
-static V3 g_obj_verts[MAX_OBJ_VERTS];
-static int g_obj_nverts = 0;
-static ObjMat g_obj_mats[MAX_OBJ_MATS];
-static int g_obj_nmats = 0;
-static ObjTri g_ak_tris[MAX_OBJ_TRIS];
-static int g_ak_ntris = 0, g_ak_loaded = 0;
-static char g_base_dir[256] = "";
+typedef struct {
+    ScreenVert v[3];
+} ScreenTri;
 
-static SortedTri g_vm_sorted[MAX_VM_TRI];
-static WorldFace g_enemy_faces[MAX_ENEMY_FACES];
-static int g_enemy_nfaces = 0;
+static ScreenTri s_batch[MAX_BATCH_TRIS];
+static int s_batch_count = 0;
 
-static float cam_x = SPAWN_X, cam_y = EYE_H, cam_z = SPAWN_Z;
-static float foot_y = 0.0f, vx = 0.0f, vy = 0.0f, vz = 0.0f;
-static float yaw = 0.0f, pitch = 0.02f;
-static float sin_y = 0.0f, cos_y = 1.0f, sin_p = 0.0f, cos_p = 1.0f;
-static float move_spd = 0.0f, move_time = 0.0f;
-static int on_ground = 1, is_walking = 0, is_sprinting = 0;
-static RenderMode g_mode = RENDER_SOLID;
-static float g_time_s = 0.0f;
+static qword_t *flush_batch(qword_t *q, u32 abe) {
+    if (s_batch_count <= 0) return q;
+    int nverts = s_batch_count * 3;
+    u32 prim_bits = (u32)ps2_prim(3 /* TRIANGLE */, 1 /* GOURAUD */, abe);
 
-static int ak_ammo = 30, ak_reserve = 90;
-static WeaponAnim w_anim = ANIM_IDLE;
-static float w_time = 0.0f, w_dur = 0.0f, w_equip = 0.0f;
-static float fire_cd = 0.0f, recoil_kick = 0.0f, muzzle_flash = 0.0f, hit_marker = 0.0f;
-static int last_headshot = 0;
+    /* REGLIST con 2 registros por vertice: RGBAQ (0x1) y XYZ2 (0x5) */
+    q->dw[0] = ps2_giftag((u32)nverts, 0, 1, prim_bits, 1 /* REGLIST */, 2);
+    q->dw[1] = (PS2_REG_XYZ2 << 4) | PS2_REG_RGBAQ;
+    q++;
 
-static V3 tracer_a, tracer_b;
-static float tracer_timer = 0.0f;
-static EnemyState g_enemy;
-static u32 g_rng = 0x1337C516u;
+    for (int i = 0; i < s_batch_count; i++) {
+        for (int k = 0; k < 3; k++) {
+            ScreenVert *sv = &s_batch[i].v[k];
+            q->dw[0] = ps2_rgbaq(sv->r, sv->g, sv->b, sv->a);
+            q->dw[1] = ps2_xyz2(sv->sx, sv->sy, sv->iz);
+            q++;
+        }
+    }
+    s_batch_count = 0;
+    return q;
+}
 
-static const WeaponBox g_ak_fallback[5] = {
-    { -0.022f, -0.035f, -0.22f,  0.022f,  0.035f,  0.08f,  45,  48,  52 },
-    { -0.018f, -0.028f,  0.08f,  0.018f,  0.026f,  0.28f, 138,  82,  42 },
-    { -0.014f, -0.140f, -0.02f,  0.014f, -0.035f,  0.05f, 165,  95,  45 },
-    { -0.008f,  0.005f,  0.28f,  0.008f,  0.022f,  0.52f,  35,  38,  42 },
-    { -0.020f, -0.045f, -0.44f,  0.020f,  0.020f, -0.22f, 138,  82,  42 }
+static qword_t *push_screen_tri(qword_t *q, ScreenVert a, ScreenVert b, ScreenVert c) {
+    if (s_batch_count >= MAX_BATCH_TRIS) {
+        q = flush_batch(q, 0);
+    }
+    s_batch[s_batch_count].v[0] = a;
+    s_batch[s_batch_count].v[1] = b;
+    s_batch[s_batch_count].v[2] = c;
+    s_batch_count++;
+    return q;
+}
+
+static void project_cam_vert(Vec3 p, ColorRGB col, float shade, int alpha,
+                             u32 z_min, u32 z_span, float fog_start, float fog_end,
+                             ColorRGB fog_col, ScreenVert *out) {
+    float invz = 1.0f / p.z;
+    out->sx = HALF_W + p.x * FOCAL * invz;
+    out->sy = HALF_H - p.y * FOCAL * invz;
+
+    /* Z invertido: mas cerca = Z mayor para ZTST = GEQUAL */
+    float zn = clampf((FAR_CLIP - p.z) / (FAR_CLIP - NEAR_CLIP), 0.0f, 1.0f);
+    if (z_span == 0x001F0000U) {
+        /* Banda cercana reservada para el viewmodel (Karambit) */
+        zn = clampf((3.2f - p.z) / 3.08f, 0.0f, 1.0f);
+    } else {
+        /* Curva no lineal ligera para mejor precision cerca de la camara */
+        zn = clampf(0.18f / (p.z + 0.06f) + zn * 0.25f, 0.0f, 1.0f);
+    }
+    out->iz = z_min + (u32)(zn * (float)z_span);
+
+    float r = (float)col.r * shade;
+    float g = (float)col.g * shade;
+    float b = (float)col.b * shade;
+
+    if (fog_end > fog_start) {
+        float ft = clampf((p.z - fog_start) / (fog_end - fog_start), 0.0f, 0.78f);
+        r = r + ((float)fog_col.r - r) * ft;
+        g = g + ((float)fog_col.g - g) * ft;
+        b = b + ((float)fog_col.b - b) * ft;
+    }
+
+    out->r = (int)r;
+    out->g = (int)g;
+    out->b = (int)b;
+    out->a = alpha;
+}
+
+static qword_t *emit_cam_tri(qword_t *q, Vec3 c0, Vec3 c1, Vec3 c2, ColorRGB col,
+                             float shade, int is_viewmodel, int double_sided) {
+    /* Recorte rapido por plano cercano (z_cam >= NEAR_CLIP) */
+    Vec3 in_v[3] = { c0, c1, c2 };
+    Vec3 out_v[4];
+    int out_n = 0;
+
+    for (int i = 0; i < 3; i++) {
+        Vec3 cur = in_v[i];
+        Vec3 nxt = in_v[(i + 1) % 3];
+        int cur_in = (cur.z >= NEAR_CLIP);
+        int nxt_in = (nxt.z >= NEAR_CLIP);
+
+        if (cur_in && nxt_in) {
+            out_v[out_n++] = nxt;
+        } else if (cur_in && !nxt_in) {
+            float t = (NEAR_CLIP - cur.z) / (nxt.z - cur.z);
+            out_v[out_n++] = v3(cur.x + (nxt.x - cur.x) * t,
+                                cur.y + (nxt.y - cur.y) * t,
+                                NEAR_CLIP);
+        } else if (!cur_in && nxt_in) {
+            float t = (NEAR_CLIP - cur.z) / (nxt.z - cur.z);
+            out_v[out_n++] = v3(cur.x + (nxt.x - cur.x) * t,
+                                cur.y + (nxt.y - cur.y) * t,
+                                NEAR_CLIP);
+            out_v[out_n++] = nxt;
+        }
+    }
+
+    if (out_n < 3) return q;
+
+    u32 z_min  = is_viewmodel ? 0x00E00000U : 0x00000010U;
+    u32 z_span = is_viewmodel ? 0x001F0000U : 0x00DF0000U;
+    ColorRGB fog = {168, 208, 238};
+    float f0 = is_viewmodel ? 999.0f : 75.0f;
+    float f1 = is_viewmodel ? 1000.0f : 310.0f;
+
+    ScreenVert sv[4];
+    for (int i = 0; i < out_n; i++) {
+        /* Variacion Gouraud sutil en altura/profundidad para volumen tipo CS */
+        float grad = 0.94f + 0.08f * clampf(out_v[i].y * 0.1f + 0.5f, 0.0f, 1.0f);
+        project_cam_vert(out_v[i], col, shade * grad, 0x80, z_min, z_span, f0, f1, fog, &sv[i]);
+    }
+
+    int tris = out_n - 2;
+    for (int t = 0; t < tris; t++) {
+        ScreenVert a = sv[0], b = sv[t + 1], c = sv[t + 2];
+        /* Descarte rapido fuera de pantalla */
+        if ((a.sx < -80 && b.sx < -80 && c.sx < -80) ||
+            (a.sx > SCREEN_W + 80 && b.sx > SCREEN_W + 80 && c.sx > SCREEN_W + 80) ||
+            (a.sy < -80 && b.sy < -80 && c.sy < -80) ||
+            (a.sy > SCREEN_H + 80 && b.sy > SCREEN_H + 80 && c.sy > SCREEN_H + 80)) {
+            continue;
+        }
+        if (!double_sided) {
+            float area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
+            if (area >= 0.0f) continue;
+        }
+        q = push_screen_tri(q, a, b, c);
+    }
+    return q;
+}
+
+static qword_t *emit_rect_2d(qword_t *q, float x, float y, float w, float h,
+                             ColorRGB top_c, ColorRGB bot_c, int alpha, u32 iz) {
+    ScreenVert a = {x,     y,     iz, top_c.r, top_c.g, top_c.b, alpha};
+    ScreenVert b = {x + w, y,     iz, top_c.r, top_c.g, top_c.b, alpha};
+    ScreenVert c = {x + w, y + h, iz, bot_c.r, bot_c.g, bot_c.b, alpha};
+    ScreenVert d = {x,     y + h, iz, bot_c.r, bot_c.g, bot_c.b, alpha};
+    q = push_screen_tri(q, a, b, c);
+    q = push_screen_tri(q, a, c, d);
+    return q;
+}
+
+/* ============================================================================
+ * Mapa Surf en el Cielo: 10 rampas FINAS y CURVADAS (Bezier cuadratico)
+ * Pendiente lateral ~58 grados (normal.y < 0.70) ideal para surf CS 1.6 real!
+ * ============================================================================ */
+typedef struct {
+    Vec3  p0;         /* inicio superior de la curva */
+    Vec3  p1;         /* punto de control que curva la rampa */
+    Vec3  p2;         /* final inferior de la curva */
+    float half_w;     /* semiancho fino de la rampa */
+    float height;     /* altura de la cresta (mas alta = angulo surf mas rapido) */
+    ColorRGB left_c;
+    ColorRGB right_c;
+} CurvedRamp;
+
+#define NUM_RAMPS 10
+#define RAMP_SEGS 6
+
+static const CurvedRamp g_ramps[NUM_RAMPS] = {
+    /* 1. Entrada recta con leve curva derecha hacia abajo */
+    { {  0.0f,  41.0f,  10.0f }, {  1.5f,  34.0f,  36.0f }, {  8.5f,  25.0f,  60.0f }, 2.6f, 4.4f, { 74, 126, 162}, { 50,  88, 118} },
+    /* 2. Curva amplia a la derecha descendiendo */
+    { { 11.5f,  23.5f,  65.0f }, { 22.0f,  13.0f,  96.0f }, {  8.0f,   1.0f, 126.0f }, 2.7f, 4.6f, { 84, 134, 168}, { 56,  94, 124} },
+    /* 3. S-Curve pronunciada hacia la izquierda */
+    { {  4.5f,  -0.5f, 131.0f }, {-14.0f, -12.0f, 162.0f }, {-16.5f, -25.0f, 194.0f }, 2.6f, 4.6f, { 92, 140, 174}, { 60,  98, 128} },
+    /* 4. Plunge curvo hacia el centro con aceleracion fuerte */
+    { {-14.0f, -26.5f, 200.0f }, {-12.0f, -43.0f, 234.0f }, {  4.0f, -56.0f, 266.0f }, 2.8f, 4.8f, { 72, 124, 160}, { 48,  84, 114} },
+    /* 5. Curva barrida hacia la derecha */
+    { {  7.5f, -57.5f, 272.0f }, { 25.0f, -70.0f, 304.0f }, { 14.0f, -85.0f, 338.0f }, 2.7f, 4.7f, {220, 152,  54}, {168, 108,  32} },
+    /* 6 & 7. Doble carril fino y curvado (split) */
+    { {  6.0f, -86.5f, 345.0f }, {-10.0f, -98.0f, 376.0f }, {-14.0f,-112.0f, 412.0f }, 2.4f, 4.3f, { 68, 162, 190}, { 42, 118, 144} },
+    { { 17.0f, -86.5f, 345.0f }, { 28.0f, -98.0f, 376.0f }, { 14.0f,-112.0f, 412.0f }, 2.4f, 4.3f, {224, 154,  58}, {172, 110,  34} },
+    /* 8. Bajada en picado curvada hacia el centro */
+    { {  0.0f,-113.0f, 418.0f }, {-16.0f,-128.0f, 452.0f }, { -2.0f,-144.0f, 488.0f }, 2.9f, 4.9f, { 80, 132, 166}, { 54,  92, 122} },
+    /* 9. Curva cerrada de salida */
+    { {  1.5f,-145.5f, 494.0f }, { 18.0f,-157.0f, 526.0f }, {  4.0f,-168.0f, 558.0f }, 2.8f, 4.7f, { 90, 138, 172}, { 58,  96, 126} },
+    /* 10. Rampa fina lanzadora curvada hacia arriba (meta) */
+    { {  2.0f,-168.5f, 564.0f }, {  0.0f,-168.0f, 588.0f }, {  0.0f,-156.0f, 612.0f }, 3.1f, 4.4f, {234, 162,  56}, {182, 114,  34} }
 };
 
-static const EnemyPart g_enemy_parts[7] = {
-    { -0.22f, 0.85f, -0.13f,  0.22f, 1.48f,  0.13f,  62,  82, 110, 0, 0 },
-    { -0.13f, 1.50f, -0.13f,  0.13f, 1.78f,  0.13f, 215, 175, 145, 1, 1 },
-    { -0.14f, 1.66f, -0.14f,  0.14f, 1.80f,  0.14f,  48,  62,  46, 1, 1 },
-    { -0.20f, 0.00f, -0.10f, -0.03f, 0.85f,  0.10f,  44,  52,  66, 0, 2 },
-    {  0.03f, 0.00f, -0.10f,  0.20f, 0.85f,  0.10f,  44,  52,  66, 0, 3 },
-    { -0.34f, 0.92f, -0.08f, -0.22f, 1.45f,  0.08f,  62,  82, 110, 0, 4 },
-    {  0.22f, 0.92f, -0.08f,  0.34f, 1.45f,  0.08f,  62,  82, 110, 0, 5 }
-};
-static inline float clampf(float v, float lo, float hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
-static inline unsigned char clamp_u8(int v) { return (unsigned char)((v < 0) ? 0 : ((v > 255) ? 255 : v)); }
-
-static float frand_sym(void) {
-    g_rng = g_rng * 1664525u + 1013904223u;
-    return ((float)((g_rng >> 8) & 0xFFFFu) / 32767.5f) - 1.0f;
+static inline Vec3 bezier_q(Vec3 p0, Vec3 p1, Vec3 p2, float t) {
+    float u = 1.0f - t;
+    return v3(u * u * p0.x + 2.0f * u * t * p1.x + t * t * p2.x,
+              u * u * p0.y + 2.0f * u * t * p1.y + t * t * p2.y,
+              u * u * p0.z + 2.0f * u * t * p1.z + t * t * p2.z);
 }
 
-static V3 v3_sub(V3 a, V3 b) { V3 r = { a.x - b.x, a.y - b.y, a.z - b.z }; return r; }
-static V3 v3_cross(V3 a, V3 b) {
-    V3 r = { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
-    return r;
-}
-static V3 v3_norm(V3 v) {
-    float l = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
-    if (l > 1e-6f) { float inv = 1.0f / l; v.x *= inv; v.y *= inv; v.z *= inv; }
-    return v;
+static inline Vec3 bezier_q_tan(Vec3 p0, Vec3 p1, Vec3 p2, float t) {
+    float u = 1.0f - t;
+    return v3_norm(v3(2.0f * u * (p1.x - p0.x) + 2.0f * t * (p2.x - p1.x),
+                      2.0f * u * (p1.y - p0.y) + 2.0f * t * (p2.y - p1.y),
+                      2.0f * u * (p1.z - p0.z) + 2.0f * t * (p2.z - p1.z)));
 }
 
-static V3 rot_euler(V3 p, float rx, float ry, float rz) {
-    float cx = cosf(rx), sx = sinf(rx), cy = cosf(ry), sy = sinf(ry), cz = cosf(rz), sz = sinf(rz);
-    float y1 = p.y * cx - p.z * sx, z1 = p.y * sx + p.z * cx;
-    float x2 = p.x * cy + z1 * sy, z2 = -p.x * sy + z1 * cy;
-    V3 out = { x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2 };
+/* Planos exactos de colision generados desde las mismas caras de las rampas */
+typedef struct {
+    Vec3  a, b, c, d;   /* quad inclinado (left o right face) */
+    Vec3  center;
+    Vec3  normal;       /* normal apuntando hacia afuera/arriba */
+    float min_x, max_x, min_y, max_y, min_z, max_z;
+    float side_sign;    /* -1 izquierda, +1 derecha */
+} SurfFace;
+
+#define MAX_SURF_FACES (NUM_RAMPS * RAMP_SEGS * 2)
+static SurfFace g_surf_faces[MAX_SURF_FACES];
+static int g_surf_face_count = 0;
+
+static void register_surf_face(Vec3 a, Vec3 b, Vec3 c, Vec3 d, float side_sign) {
+    if (g_surf_face_count >= MAX_SURF_FACES) return;
+    SurfFace *f = &g_surf_faces[g_surf_face_count++];
+    f->a = a; f->b = b; f->c = c; f->d = d;
+    f->center = v3_scale(v3_add(v3_add(a, b), v3_add(c, d)), 0.25f);
+    Vec3 n = v3_norm(v3_cross(v3_sub(b, a), v3_sub(c, a)));
+    if (n.y < 0.0f) n = v3_scale(n, -1.0f);
+    f->normal = n;
+    f->side_sign = side_sign;
+
+    Vec3 pts[4] = { a, b, c, d };
+    f->min_x = f->max_x = a.x;
+    f->min_y = f->max_y = a.y;
+    f->min_z = f->max_z = a.z;
+    for (int i = 1; i < 4; i++) {
+        if (pts[i].x < f->min_x) f->min_x = pts[i].x;
+        if (pts[i].x > f->max_x) f->max_x = pts[i].x;
+        if (pts[i].y < f->min_y) f->min_y = pts[i].y;
+        if (pts[i].y > f->max_y) f->max_y = pts[i].y;
+        if (pts[i].z < f->min_z) f->min_z = pts[i].z;
+        if (pts[i].z > f->max_z) f->max_z = pts[i].z;
+    }
+}
+
+static Tri3D g_world_tris[MAX_WORLD_TRIS];
+static int g_world_tri_count = 0;
+
+static void add_tri(Vec3 a, Vec3 b, Vec3 c, ColorRGB col, unsigned char emissive) {
+    if (g_world_tri_count >= MAX_WORLD_TRIS) return;
+    g_world_tris[g_world_tri_count].v0 = a;
+    g_world_tris[g_world_tri_count].v1 = b;
+    g_world_tris[g_world_tri_count].v2 = c;
+    g_world_tris[g_world_tri_count].c = col;
+    g_world_tris[g_world_tri_count].emissive = emissive;
+    g_world_tri_count++;
+}
+
+static void add_quad(Vec3 a, Vec3 b, Vec3 c, Vec3 d, ColorRGB col, unsigned char emissive) {
+    add_tri(a, b, c, col, emissive);
+    add_tri(a, c, d, col, emissive);
+}
+
+static void add_box_world(Vec3 center, Vec3 half, ColorRGB top_c, ColorRGB side_c) {
+    Vec3 p0 = v3(center.x - half.x, center.y + half.y, center.z - half.z);
+    Vec3 p1 = v3(center.x + half.x, center.y + half.y, center.z - half.z);
+    Vec3 p2 = v3(center.x + half.x, center.y + half.y, center.z + half.z);
+    Vec3 p3 = v3(center.x - half.x, center.y + half.y, center.z + half.z);
+    Vec3 b0 = v3(center.x - half.x, center.y - half.y, center.z - half.z);
+    Vec3 b1 = v3(center.x + half.x, center.y - half.y, center.z - half.z);
+    Vec3 b2 = v3(center.x + half.x, center.y - half.y, center.z + half.z);
+    Vec3 b3 = v3(center.x - half.x, center.y - half.y, center.z + half.z);
+
+    add_quad(p0, p1, p2, p3, top_c, 0);
+    add_quad(b0, b3, b2, b1, side_c, 0);
+    add_quad(b0, b1, p1, p0, side_c, 0);
+    add_quad(b2, b3, p3, p2, side_c, 0);
+    add_quad(b3, b0, p0, p3, side_c, 0);
+    add_quad(b1, b2, p2, p1, side_c, 0);
+}
+
+/* Aqui luego puedes reemplazar build_surf_world() por tu loader de .OBJ */
+static void build_surf_world(void) {
+    g_world_tri_count = 0;
+    g_surf_face_count = 0;
+
+    ColorRGB deck_top  = { 86,  96, 110 };
+    ColorRGB deck_side = { 46,  54,  66 };
+    ColorRGB rail_col  = {238, 162,  52 };
+    ColorRGB spine_col = { 28,  36,  46 };
+    ColorRGB trim_cyan = { 62, 206, 232 };
+    ColorRGB cloud_c   = {228, 238, 248 };
+    Vec3 up = v3(0.0f, 1.0f, 0.0f);
+
+    /* Plataforma inicial en lo alto del cielo */
+    add_box_world(v3(0.0f, 43.0f, 1.0f), v3(6.5f, 0.8f, 7.5f), deck_top, deck_side);
+    add_box_world(v3(-6.2f, 44.2f, 1.0f), v3(0.3f, 0.6f, 7.2f), rail_col, deck_side);
+    add_box_world(v3( 6.2f, 44.2f, 1.0f), v3(0.3f, 0.6f, 7.2f), rail_col, deck_side);
+
+    /* 10 rampas finas y curvadas (Bezier) descendentes */
+    for (int i = 0; i < NUM_RAMPS; i++) {
+        const CurvedRamp *r = &g_ramps[i];
+        ColorRGB ridge_c = (i == 4 || i == 6 || i == 9) ? rail_col : trim_cyan;
+
+        for (int s = 0; s < RAMP_SEGS; s++) {
+            float t0 = (float)s / (float)RAMP_SEGS;
+            float t1 = (float)(s + 1) / (float)RAMP_SEGS;
+
+            Vec3 pA = bezier_q(r->p0, r->p1, r->p2, t0);
+            Vec3 pB = bezier_q(r->p0, r->p1, r->p2, t1);
+            Vec3 tanA = bezier_q_tan(r->p0, r->p1, r->p2, t0);
+            Vec3 tanB = bezier_q_tan(r->p0, r->p1, r->p2, t1);
+
+            /* Semiancho y peralte fino para look razor-blade surf */
+            Vec3 rightA = v3_norm(v3_cross(up, tanA));
+            Vec3 rightB = v3_norm(v3_cross(up, tanB));
+
+            Vec3 sL = v3_add(pA, v3_scale(rightA, -r->half_w));
+            Vec3 sR = v3_add(pA, v3_scale(rightA,  r->half_w));
+            Vec3 sT = v3_add(pA, v3_scale(up,      r->height));
+
+            Vec3 eL = v3_add(pB, v3_scale(rightB, -r->half_w));
+            Vec3 eR = v3_add(pB, v3_scale(rightB,  r->half_w));
+            Vec3 eT = v3_add(pB, v3_scale(up,      r->height));
+
+            /* Caras laterales afiladas (para deslizar estilo CS 1.6) */
+            add_quad(sL, sT, eT, eL, r->left_c, 0);
+            add_quad(sT, sR, eR, eT, r->right_c, 0);
+            add_quad(sR, sL, eL, eR, spine_col, 0);
+
+            register_surf_face(sL, sT, eT, eL, -1.0f);
+            register_surf_face(sT, sR, eR, eT,  1.0f);
+
+            if (s == 0) add_tri(sL, sR, sT, spine_col, 0);
+            if (s == RAMP_SEGS - 1) add_tri(eR, eL, eT, spine_col, 0);
+
+            /* Filo superior fino brillante (guia visual de la curva) */
+            Vec3 oT = v3_scale(up, 0.10f);
+            Vec3 oWA = v3_scale(rightA, 0.12f);
+            Vec3 oWB = v3_scale(rightB, 0.12f);
+            add_quad(v3_add(v3_sub(sT, oWA), oT), v3_add(v3_add(sT, oWA), oT),
+                     v3_add(v3_add(eT, oWB), oT), v3_add(v3_sub(eT, oWB), oT),
+                     ridge_c, 1);
+        }
+    }
+
+    /* Plataforma de llegada (meta -> auto respawn) */
+    add_box_world(v3(0.0f, -153.5f, 636.0f), v3(18.0f, 1.2f, 18.0f), deck_top, deck_side);
+    add_box_world(v3(0.0f, -152.1f, 636.0f), v3(4.8f, 0.25f, 4.8f), rail_col, deck_side);
+
+    /* Nubes low-poly flotantes alrededor del descenso curvo */
+    const Vec3 clouds[10] = {
+        {-36.0f,  26.0f,  60.0f}, { 44.0f,  12.0f, 110.0f},
+        {-48.0f, -18.0f, 175.0f}, { 48.0f, -40.0f, 240.0f},
+        {-42.0f, -72.0f, 320.0f}, { 50.0f, -96.0f, 385.0f},
+        {-52.0f,-124.0f, 460.0f}, { 48.0f,-142.0f, 520.0f},
+        {-30.0f,  38.0f, 160.0f}, { 38.0f, -20.0f, 310.0f}
+    };
+    ColorRGB cloud_side = {192, 210, 228};
+    for (int i = 0; i < 10; i++) {
+        add_box_world(clouds[i], v3(12.0f + (i % 3) * 3.0f, 2.0f, 7.5f), cloud_c, cloud_side);
+    }
+}
+
+/* ============================================================================
+ * Viewmodel Puro en Codigo C: Karambit CS2 optimizado (sin manos)
+ * ============================================================================ */
+typedef struct {
+    Vec3  offset;
+    float pitch, yaw, roll;
+} VMTransform;
+
+static Vec3 vm_apply(Vec3 p, const VMTransform *t) {
+    p = v3_rot_z(p, t->roll);
+    p = v3_rot_x(p, t->pitch);
+    p = v3_rot_y(p, t->yaw);
+    return v3_add(p, t->offset);
+}
+
+static qword_t *emit_vm_tri(qword_t *q, Vec3 a, Vec3 b, Vec3 c,
+                            const VMTransform *t, ColorRGB col, int emissive) {
+    Vec3 wa = vm_apply(a, t);
+    Vec3 wb = vm_apply(b, t);
+    Vec3 wc = vm_apply(c, t);
+
+    float shade = 1.0f;
+    if (!emissive) {
+        Vec3 n = v3_norm(v3_cross(v3_sub(wb, wa), v3_sub(wc, wa)));
+        Vec3 sun = v3_norm(v3(0.45f, 0.78f, -0.44f));
+        float ndl = v3_dot(n, sun);
+        if (ndl < 0.0f) ndl = -ndl * 0.35f; /* bounce suave */
+        float hemi = 0.5f + 0.5f * n.y;
+        shade = 0.42f + 0.46f * ndl + 0.20f * hemi;
+    }
+    return emit_cam_tri(q, wa, wb, wc, col, shade, 1, 1);
+}
+
+static qword_t *emit_vm_quad(qword_t *q, Vec3 a, Vec3 b, Vec3 c, Vec3 d,
+                             const VMTransform *t, ColorRGB col, int emissive) {
+    q = emit_vm_tri(q, a, b, c, t, col, emissive);
+    q = emit_vm_tri(q, a, c, d, t, col, emissive);
+    return q;
+}
+
+/* ============================================================================
+ * Cuchillo KARAMBIT CS2 optimizado (SIN MANOS -> ultra rapido a 60 FPS!)
+ * ~136 triangulos: anillo trasero, mango curvo G10 y garra azul acero.
+ * ============================================================================ */
+static Vec3 vm_rot_ring(Vec3 p, float rx, float ry, float ang_z) {
+    /* Giro exacto alrededor del centro del anillo para inspeccion real CS2 */
+    p.x -= rx;
+    p.y -= ry;
+    p = v3_rot_z(p, ang_z);
+    return p;
+}
+
+static qword_t *emit_vm_tri_ring(qword_t *q, Vec3 a, Vec3 b, Vec3 c,
+                                 float rx, float ry, float spin_z,
+                                 const VMTransform *t, ColorRGB col) {
+    return emit_vm_tri(q,
+                       vm_rot_ring(a, rx, ry, spin_z),
+                       vm_rot_ring(b, rx, ry, spin_z),
+                       vm_rot_ring(c, rx, ry, spin_z),
+                       t, col, 0);
+}
+
+static qword_t *emit_vm_quad_ring(qword_t *q, Vec3 a, Vec3 b, Vec3 c, Vec3 d,
+                                  float rx, float ry, float spin_z,
+                                  const VMTransform *t, ColorRGB col) {
+    q = emit_vm_tri_ring(q, a, b, c, rx, ry, spin_z, t, col);
+    q = emit_vm_tri_ring(q, a, c, d, rx, ry, spin_z, t, col);
+    return q;
+}
+
+static qword_t *render_knife_and_hands(qword_t *q, float time_s, float speed,
+                                       float bank, float yaw_lag,
+                                       float slash_t, float inspect_t) {
+    ColorRGB blade_out = {  72, 128, 212 }; /* acero azul Doppler brillante */
+    ColorRGB blade_in  = {  34,  56, 102 }; /* bisel interior cobalto oscuro */
+    ColorRGB edge_hi   = { 214, 232, 252 }; /* filo espejo plateado */
+    ColorRGB grip_c    = {  32,  36,  44 }; /* cachas negras G10 */
+    ColorRGB metal_c   = {  68,  78,  94 }; /* anillo y liner gunmetal */
+    ColorRGB pin_c     = { 176, 190, 208 }; /* perno pivote plateado */
+
+    const float RING_CX = -0.145f;
+    const float RING_CY = -0.052f;
+
+    float bob_x = sinf(time_s * 1.9f) * 0.008f + clampf(yaw_lag * 0.018f, -0.025f, 0.025f);
+    float bob_y = cosf(time_s * 3.8f) * 0.006f - clampf(speed * 0.00028f, 0.0f, 0.020f);
+    float slash_ang = sinf(slash_t * PI_F);
+    float insp_ease = sinf(inspect_t * PI_F);
+    /* Giro completo 360 sobre el anillo al inspeccionar */
+    float spin_z = inspect_t * (PI_F * 2.0f) + slash_ang * 0.45f;
+
+    VMTransform kt;
+    kt.offset = v3(0.18f + bob_x - slash_ang * 0.14f - insp_ease * 0.09f,
+                   -0.17f + bob_y + slash_ang * 0.06f + insp_ease * 0.08f,
+                   0.52f - slash_ang * 0.06f - insp_ease * 0.04f);
+    kt.pitch =  0.08f + slash_ang * 0.42f + insp_ease * 0.12f;
+    kt.yaw   = -0.24f - slash_ang * 0.65f + insp_ease * 0.32f;
+    kt.roll  =  0.10f + bank * 0.28f - slash_ang * 0.55f;
+
+    /* 1. Anillo trasero del dedo indice (8 segmentos ultraligeros) */
+    {
+        const int segs = 8;
+        const float r_in = 0.023f, r_out = 0.041f, hz = 0.0072f;
+        for (int i = 0; i < segs; i++) {
+            float a0 = ((float)i / (float)segs) * PI_F * 2.0f;
+            float a1 = ((float)(i + 1) / (float)segs) * PI_F * 2.0f;
+            float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+
+            Vec3 i0f = v3(RING_CX + c0 * r_in,  RING_CY + s0 * r_in,   hz);
+            Vec3 i1f = v3(RING_CX + c1 * r_in,  RING_CY + s1 * r_in,   hz);
+            Vec3 o0f = v3(RING_CX + c0 * r_out, RING_CY + s0 * r_out,  hz);
+            Vec3 o1f = v3(RING_CX + c1 * r_out, RING_CY + s1 * r_out,  hz);
+            Vec3 o0b = v3(RING_CX + c0 * r_out, RING_CY + s0 * r_out, -hz);
+            Vec3 o1b = v3(RING_CX + c1 * r_out, RING_CY + s1 * r_out, -hz);
+
+            q = emit_vm_quad_ring(q, i0f, o0f, o1f, i1f, RING_CX, RING_CY, spin_z, &kt, metal_c);
+            q = emit_vm_quad_ring(q, o0f, o0b, o1b, o1f, RING_CX, RING_CY, spin_z, &kt, metal_c);
+        }
+    }
+
+    /* 2. Mango curvo ergonomico con muescas para dedos */
+    {
+        const float hs[5][2] = {
+            {-0.120f,-0.018f}, {-0.074f, 0.025f}, {-0.024f, 0.044f}, {0.022f, 0.046f}, {0.056f, 0.041f}
+        };
+        const float hb[5][2] = {
+            {-0.106f,-0.066f}, {-0.062f,-0.036f}, {-0.020f,-0.019f}, {0.018f,-0.012f}, {0.046f,-0.002f}
+        };
+        const float hz = 0.0115f;
+        for (int i = 0; i < 4; i++) {
+            Vec3 s0f = v3(hs[i][0],   hs[i][1],   hz);
+            Vec3 s1f = v3(hs[i+1][0], hs[i+1][1], hz);
+            Vec3 b0f = v3(hb[i][0],   hb[i][1],   hz);
+            Vec3 b1f = v3(hb[i+1][0], hb[i+1][1], hz);
+            Vec3 s0b = v3(hs[i][0],   hs[i][1],  -hz);
+            Vec3 s1b = v3(hs[i+1][0], hs[i+1][1],-hz);
+            Vec3 b0b = v3(hb[i][0],   hb[i][1],  -hz);
+            Vec3 b1b = v3(hb[i+1][0], hb[i+1][1],-hz);
+
+            q = emit_vm_quad_ring(q, b0f, b1f, s1f, s0f, RING_CX, RING_CY, spin_z, &kt, grip_c);
+            q = emit_vm_quad_ring(q, s0b, s1b, b1b, b0b, RING_CX, RING_CY, spin_z, &kt, grip_c);
+            q = emit_vm_quad_ring(q, s0f, s1f, s1b, s0b, RING_CX, RING_CY, spin_z, &kt, metal_c);
+            q = emit_vm_quad_ring(q, b0b, b1b, b1f, b0f, RING_CX, RING_CY, spin_z, &kt, metal_c);
+        }
+        /* Perno pivote metalico brillante */
+        Vec3 pf0 = v3(0.018f, 0.012f, hz + 0.001f), pf1 = v3(0.031f, 0.012f, hz + 0.001f);
+        Vec3 pf2 = v3(0.031f, 0.025f, hz + 0.001f), pf3 = v3(0.018f, 0.025f, hz + 0.001f);
+        q = emit_vm_quad_ring(q, pf0, pf1, pf2, pf3, RING_CX, RING_CY, spin_z, &kt, pin_c);
+    }
+
+    /* 3. Hoja curva en garra (Karambit Blue-Steel / Doppler en diamante!) */
+    {
+        const float bo[6][2] = {
+            {0.046f,-0.002f}, {0.106f,-0.010f}, {0.168f, 0.016f},
+            {0.214f, 0.072f}, {0.218f, 0.142f}, {0.184f, 0.198f}
+        };
+        const float bi[6][2] = {
+            {0.056f, 0.041f}, {0.098f, 0.033f}, {0.144f, 0.050f},
+            {0.178f, 0.090f}, {0.182f, 0.142f}, {0.168f, 0.184f}
+        };
+        const Vec3 tip = v3(0.138f, 0.222f, 0.0f);
+
+        for (int i = 0; i < 5; i++) {
+            float t0 = (float)i / 6.0f, t1 = (float)(i + 1) / 6.0f;
+            float z0 = 0.0080f * (1.0f - t0 * 0.55f);
+            float z1 = 0.0080f * (1.0f - t1 * 0.55f);
+
+            Vec3 o0 = v3(bo[i][0],   bo[i][1],   0.0f);
+            Vec3 o1 = v3(bo[i+1][0], bo[i+1][1], 0.0f);
+            Vec3 n0 = v3(bi[i][0],   bi[i][1],   0.0f);
+            Vec3 n1 = v3(bi[i+1][0], bi[i+1][1], 0.0f);
+            Vec3 r0f = v3(o0.x * 0.58f + n0.x * 0.42f, o0.y * 0.58f + n0.y * 0.42f,  z0);
+            Vec3 r1f = v3(o1.x * 0.58f + n1.x * 0.42f, o1.y * 0.58f + n1.y * 0.42f,  z1);
+            Vec3 r0b = v3(r0f.x, r0f.y, -z0);
+            Vec3 r1b = v3(r1f.x, r1f.y, -z1);
+
+            /* Lado frontal y trasero en dos tonos + brillo de filo */
+            q = emit_vm_quad_ring(q, o0, o1, r1f, r0f, RING_CX, RING_CY, spin_z, &kt, blade_out);
+            q = emit_vm_quad_ring(q, r0f, r1f, n1, n0, RING_CX, RING_CY, spin_z, &kt, i == 4 ? edge_hi : blade_in);
+            q = emit_vm_quad_ring(q, r0b, r1b, o1, o0, RING_CX, RING_CY, spin_z, &kt, blade_out);
+            q = emit_vm_quad_ring(q, n0, n1, r1b, r0b, RING_CX, RING_CY, spin_z, &kt, blade_in);
+        }
+
+        /* Punta afilada en garra mirando hacia atras */
+        Vec3 oL = v3(bo[5][0], bo[5][1], 0.0f);
+        Vec3 nL = v3(bi[5][0], bi[5][1], 0.0f);
+        Vec3 rLf = v3(oL.x * 0.58f + nL.x * 0.42f, oL.y * 0.58f + nL.y * 0.42f,  0.0032f);
+        Vec3 rLb = v3(rLf.x, rLf.y, -0.0032f);
+        q = emit_vm_tri_ring(q, oL, tip, rLf, RING_CX, RING_CY, spin_z, &kt, blade_out);
+        q = emit_vm_tri_ring(q, rLf, tip, nL, RING_CX, RING_CY, spin_z, &kt, edge_hi);
+        q = emit_vm_tri_ring(q, rLb, tip, oL, RING_CX, RING_CY, spin_z, &kt, blade_out);
+        q = emit_vm_tri_ring(q, nL, tip, rLb, RING_CX, RING_CY, spin_z, &kt, edge_hi);
+    }
+
+    return q;
+}
+
+/* ============================================================================
+ * DualShock 2 (libpad no-bloqueante, seguro para PS2 fisica via uLaunchELF)
+ * ============================================================================ */
+static char g_pad_buf[256] __attribute__((aligned(64)));
+static int  g_pad_ready = 0;
+static int  g_pad_mode_set = 0;
+
+typedef struct {
+    float lx, ly; /* -1..1 */
+    float rx, ry; /* -1..1 */
+    u32   held;
+    u32   pressed;
+} PadInput;
+
+static u32 g_prev_btns = 0;
+
+static void init_ps2_pad(void) {
+    SifLoadModule("rom0:SIO2MAN", 0, NULL);
+    SifLoadModule("rom0:PADMAN", 0, NULL);
+    padInit(0);
+    padPortOpen(0, 0, g_pad_buf);
+}
+
+static float norm_stick(unsigned char v) {
+    float f = ((float)v - 127.5f) / 127.5f;
+    if (fabsf(f) < 0.14f) return 0.0f;
+    return f;
+}
+
+static void poll_ps2_pad(PadInput *in) {
+    struct padButtonStatus btns;
+    memset(in, 0, sizeof(*in));
+
+    int state = padGetState(0, 0);
+    if (state != PAD_STATE_STABLE && state != PAD_STATE_FINDCTP1) {
+        g_pad_ready = 0;
+        g_pad_mode_set = 0;
+        return;
+    }
+
+    if (!g_pad_mode_set) {
+        padSetMainMode(0, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
+        g_pad_mode_set = 1;
+        return;
+    }
+
+    g_pad_ready = 1;
+    if (padRead(0, 0, &btns) != 0) {
+        u32 paddata = 0xFFFFU ^ (u32)btns.btns;
+        in->held = paddata;
+        in->pressed = paddata & (~g_prev_btns);
+        g_prev_btns = paddata;
+        in->lx = norm_stick(btns.ljoy_h);
+        in->ly = norm_stick(btns.ljoy_v);
+        in->rx = norm_stick(btns.rjoy_h);
+        in->ry = norm_stick(btns.rjoy_v);
+    }
+}
+
+/* ============================================================================
+ * Motor autentico Half-Life / CS 1.6 GoldSrc (pm_shared.c) — SIN DEMO
+ *  - Tickrate fijo 100 Hz (HL_FIXED_DT = 0.01s) + interpolacion suave
+ *  - PM_StartGravity / PM_FinishGravity (gravedad dividida -> surf sedoso!)
+ *  - PM_FlyMove con hasta 4 planos de colision + crease slide (cruz de normales)
+ *  - PM_AirAccelerate (sv_airaccelerate 100, cap 30 u/s) + PM_Friction
+ * ============================================================================ */
+#define HL_FIXED_DT       0.01f  /* 100 Hz exacto de surf CS 1.6 */
+#define HL_GRAVITY       24.0f   /* ~800 u/s^2 escalado al mundo */
+#define HL_MAXSPEED      30.0f   /* ~320 u/s */
+#define HL_AIR_WISHCAP    3.0f   /* ~30 u/s cap de GoldSrc */
+#define HL_AIR_ACCEL    100.0f   /* sv_airaccelerate 100 */
+#define HL_GROUND_ACCEL  10.0f   /* sv_accelerate 10 */
+#define HL_FRICTION       4.0f   /* sv_friction 4 */
+#define HL_STOPSPEED      9.0f   /* sv_stopspeed 100 */
+#define HL_JUMP_SPEED    11.4f
+#define HL_SURF_MAX_NY    0.70f  /* > 45 deg => desliza sin friccion */
+#define HL_OVERCLIP       1.001f
+#define PLAYER_RADIUS     1.15f
+#define MAX_BUMP_PLANES   4
+
+static Vec3 pm_clip_velocity(Vec3 in, Vec3 normal, float overbounce) {
+    float backoff = v3_dot(in, normal) * overbounce;
+    Vec3 out = v3_sub(in, v3_scale(normal, backoff));
+    if (out.x > -0.01f && out.x < 0.01f) out.x = 0.0f;
+    if (out.y > -0.01f && out.y < 0.01f) out.y = 0.0f;
+    if (out.z > -0.01f && out.z < 0.01f) out.z = 0.0f;
     return out;
 }
 
-static void extract_base_dir(const char *argv0) {
-    *g_base_dir = '\0';
-    if (!argv0 || !(*argv0)) return;
-    strncpy(g_base_dir, argv0, sizeof(g_base_dir) - 1);
-    *(g_base_dir + sizeof(g_base_dir) - 1) = '\0';
-    char *cut = strrchr(g_base_dir, '/');
-    char *bs = strrchr(g_base_dir, '\\');
-    char *col = strrchr(g_base_dir, ':');
-    if (bs && (!cut || bs > cut)) cut = bs;
-    if (col && (!cut || col > cut)) cut = col;
-    if (cut) *(cut + 1) = '\0';
-    else *g_base_dir = '\0';
+static Vec3 pm_air_accelerate(Vec3 vel, Vec3 wishdir, float wishspeed, float accel, float dt) {
+    float wishspd = wishspeed;
+    if (wishspd > HL_AIR_WISHCAP) wishspd = HL_AIR_WISHCAP;
+    float currentspeed = v3_dot(vel, wishdir);
+    float addspeed = wishspd - currentspeed;
+    if (addspeed <= 0.0f) return vel;
+    float accelspeed = accel * wishspeed * dt;
+    if (accelspeed > addspeed) accelspeed = addspeed;
+    return v3_add(vel, v3_scale(wishdir, accelspeed));
 }
 
-static FILE *open_asset_file(const char *filename) {
-    char path[320];
-    FILE *f = NULL;
-    if (*g_base_dir != '\0') {
-        snprintf(path, sizeof(path), "%s%s", g_base_dir, filename);
-        if ((f = fopen(path, "rb")) != NULL) return f;
-    }
-    if ((f = fopen(filename, "rb")) != NULL) return f;
-    snprintf(path, sizeof(path), "mass:%s", filename);
-    if ((f = fopen(path, "rb")) != NULL) return f;
-    snprintf(path, sizeof(path), "host:%s", filename);
-    return fopen(path, "rb");
+static Vec3 pm_friction(Vec3 vel, float dt) {
+    float spd = sqrtf(vel.x * vel.x + vel.z * vel.z);
+    if (spd < 0.1f) { vel.x = 0.0f; vel.z = 0.0f; return vel; }
+    float control = spd < HL_STOPSPEED ? HL_STOPSPEED : spd;
+    float drop = control * HL_FRICTION * dt;
+    float newspd = spd - drop;
+    if (newspd < 0.0f) newspd = 0.0f;
+    float k = newspd / spd;
+    vel.x *= k;
+    vel.z *= k;
+    return vel;
 }
 
-static int find_material(const char *name) {
-    for (int i = 0; i < g_obj_nmats; i++) {
-        if (strcmp(g_obj_mats[i].name, name) == 0) return i;
-    }
-    return -1;
+static float point_dist_face(Vec3 p, const SurfFace *f) {
+    return v3_dot(v3_sub(p, f->center), f->normal);
 }
 
-static void load_mtl_file(const char *filename) {
-    FILE *f = open_asset_file(filename);
-    if (!f) return;
-    char line[256];
-    int cur = -1;
-    while (fgets(line, sizeof(line), f)) {
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == '\r' || *p == '\n' || *p == '\0') continue;
-        if (strncmp(p, "newmtl ", 7) == 0) {
-            if (g_obj_nmats < MAX_OBJ_MATS) {
-                cur = g_obj_nmats++;
-                char *name = p + 7;
-                while (*name == ' ' || *name == '\t') name++;
-                size_t len = strcspn(name, " \t\r\n");
-                if (len >= sizeof(g_obj_mats[cur].name)) len = sizeof(g_obj_mats[cur].name) - 1;
-                memcpy(g_obj_mats[cur].name, name, len);
-                *(g_obj_mats[cur].name + len) = '\0';
-                g_obj_mats[cur].cr = 115; g_obj_mats[cur].cg = 118; g_obj_mats[cur].cb = 124;
-            } else cur = -1;
-        } else if (strncmp(p, "Kd ", 3) == 0 && cur >= 0) {
-            float r = 0.5f, g = 0.5f, b = 0.5f;
-            if (sscanf(p + 3, "%f %f %f", &r, &g, &b) == 3) {
-                g_obj_mats[cur].cr = clamp_u8((int)(r * 255.0f));
-                g_obj_mats[cur].cg = clamp_u8((int)(g * 255.0f));
-                g_obj_mats[cur].cb = clamp_u8((int)(b * 255.0f));
-            }
-        }
-    }
-    fclose(f);
-}
-
-static int parse_face_vert_idx(const char *tok) {
-    int idx = 0;
-    if (sscanf(tok, "%d", &idx) != 1) return -1;
-    idx = (idx < 0) ? (g_obj_nverts + idx) : (idx - 1);
-    return (idx < 0 || idx >= g_obj_nverts) ? -1 : idx;
-}
-
-static void expand_bounds(V3 p, float *minx, float *miny, float *minz, float *maxx, float *maxy, float *maxz) {
-    if (p.x < *minx) *minx = p.x;
-    if (p.y < *miny) *miny = p.y;
-    if (p.z < *minz) *minz = p.z;
-    if (p.x > *maxx) *maxx = p.x;
-    if (p.y > *maxy) *maxy = p.y;
-    if (p.z > *maxz) *maxz = p.z;
-}
-
-static void normalize_pt(V3 *p, float cx, float cy, float cz, float scale, int align_x_to_z) {
-    float px = (p->x - cx) * scale;
-    float py = (p->y - cy) * scale;
-    float pz = (p->z - cz) * scale;
-    if (align_x_to_z) { p->x = -pz; p->y = py; p->z = px; }
-    else { p->x = px; p->y = py; p->z = pz; }
-}
-
-static void load_ak47_obj_mtl(void) {
-    g_obj_nverts = 0; g_obj_nmats = 0; g_ak_ntris = 0; g_ak_loaded = 0;
-    load_mtl_file("ak47.mtl");
-    FILE *f = open_asset_file("ak47.obj");
-    if (!f) return;
-
-    char line[512];
-    int active_mat = -1;
-    while (fgets(line, sizeof(line), f)) {
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == '\r' || *p == '\n' || *p == '\0') continue;
-
-        if (strncmp(p, "mtllib ", 7) == 0 && g_obj_nmats == 0) {
-            char mtlname[128], *m = p + 7;
-            while (*m == ' ' || *m == '\t') m++;
-            size_t len = strcspn(m, " \t\r\n");
-            if (len > 0 && len < sizeof(mtlname)) {
-                memcpy(mtlname, m, len); *(mtlname + len) = '\0';
-                load_mtl_file(mtlname);
-            }
-        } else if (strncmp(p, "usemtl ", 7) == 0) {
-            char mname[48], *m = p + 7;
-            while (*m == ' ' || *m == '\t') m++;
-            size_t len = strcspn(m, " \t\r\n");
-            if (len >= sizeof(mname)) len = sizeof(mname) - 1;
-            memcpy(mname, m, len); *(mname + len) = '\0';
-            active_mat = find_material(mname);
-        } else if (*p == 'v' && (*(p + 1) == ' ' || *(p + 1) == '\t')) {
-            if (g_obj_nverts < MAX_OBJ_VERTS) {
-                float x, y, z;
-                if (sscanf(p + 2, "%f %f %f", &x, &y, &z) == 3) {
-                    g_obj_verts[g_obj_nverts].x = x;
-                    g_obj_verts[g_obj_nverts].y = y;
-                    g_obj_verts[g_obj_nverts].z = z;
-                    g_obj_nverts++;
-                }
-            }
-        } else if (*p == 'f' && (*(p + 1) == ' ' || *(p + 1) == '\t')) {
-            int fidx[16], fcount = 0;
-            char *tok = strtok(p + 2, " \t\r\n");
-            while (tok && fcount < 16) {
-                int vi = parse_face_vert_idx(tok);
-                if (vi >= 0) *(fidx + fcount++) = vi;
-                tok = strtok(NULL, " \t\r\n");
-            }
-            unsigned char mr = 128, mg = 115, mb = 98;
-            if (active_mat >= 0) {
-                mr = g_obj_mats[active_mat].cr;
-                mg = g_obj_mats[active_mat].cg;
-                mb = g_obj_mats[active_mat].cb;
-            }
-            for (int k = 1; k + 1 < fcount; k++) {
-                if (g_ak_ntris >= MAX_OBJ_TRIS) break;
-                ObjTri *t = &g_ak_tris[g_ak_ntris++];
-                t->a = g_obj_verts[*fidx];
-                t->b = g_obj_verts[*(fidx + k)];
-                t->c = g_obj_verts[*(fidx + k + 1)];
-                V3 n = v3_norm(v3_cross(v3_sub(t->b, t->a), v3_sub(t->c, t->a)));
-                float light = 0.62f + 0.38f * clampf(n.y * 0.7f + n.x * 0.4f - n.z * 0.3f, -0.5f, 1.0f);
-                t->cr = clamp_u8((int)((float)mr * light));
-                t->cg = clamp_u8((int)((float)mg * light));
-                t->cb = clamp_u8((int)((float)mb * light));
-            }
-        }
-    }
-    fclose(f);
-    if (g_ak_ntris <= 0) return;
-
-    float minx = 1e9f, miny = 1e9f, minz = 1e9f, maxx = -1e9f, maxy = -1e9f, maxz = -1e9f;
-    for (int i = 0; i < g_ak_ntris; i++) {
-        expand_bounds(g_ak_tris[i].a, &minx, &miny, &minz, &maxx, &maxy, &maxz);
-        expand_bounds(g_ak_tris[i].b, &minx, &miny, &minz, &maxx, &maxy, &maxz);
-        expand_bounds(g_ak_tris[i].c, &minx, &miny, &minz, &maxx, &maxy, &maxz);
-    }
-    float dx = maxx - minx, dy = maxy - miny, dz = maxz - minz;
-    float max_dim = (dx > dy) ? dx : dy;
-    if (dz > max_dim) max_dim = dz;
-    if (max_dim < 1e-5f) max_dim = 1.0f;
-
-    float scale = 0.78f / max_dim;
-    float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy), cz = 0.5f * (minz + maxz);
-    int align_x_to_z = (dx > dz * 1.35f) ? 1 : 0;
-
-    for (int i = 0; i < g_ak_ntris; i++) {
-        normalize_pt(&g_ak_tris[i].a, cx, cy, cz, scale, align_x_to_z);
-        normalize_pt(&g_ak_tris[i].b, cx, cy, cz, scale, align_x_to_z);
-        normalize_pt(&g_ak_tris[i].c, cx, cy, cz, scale, align_x_to_z);
-    }
-    g_ak_loaded = 1;
-}
-static u64 make_rgba(unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
-    return GS_SETREG_RGBAQ(r, g, b, a, 0x00);
-}
-
-static u64 apply_fog_color(unsigned char r, unsigned char g, unsigned char b, float dist) {
-    if (dist <= FOG_START) return make_rgba(r, g, b, 0x80);
-    float t = clampf((dist - FOG_START) / (FOG_FAR - FOG_START), 0.0f, 1.0f);
-    return make_rgba((unsigned char)(r * (1.0f - t) + SKY_R * t),
-                     (unsigned char)(g * (1.0f - t) + SKY_G * t),
-                     (unsigned char)(b * (1.0f - t) + SKY_B * t), 0x80);
-}
-
-static V3 world_to_view(V3 p) {
-    float dx = p.x - cam_x, dy = p.y - cam_y, dz = p.z - cam_z;
-    float rx = dx * cos_y - dz * sin_y, rz = dx * sin_y + dz * cos_y;
-    V3 v = { rx, dy * cos_p - rz * sin_p, dy * sin_p + rz * cos_p };
-    return v;
-}
-
-static int project_pt(V3 v, float near_z, float *sx, float *sy) {
-    if (v.z <= near_z) return 0;
-    float inv = focal / v.z;
-    *sx = (float)gs->Width * 0.5f + v.x * inv;
-    *sy = (float)gs->Height * 0.5f - v.y * inv;
+static int point_near_tri(Vec3 p, Vec3 a, Vec3 b, Vec3 c, Vec3 n) {
+    Vec3 e0 = v3_sub(b, a), p0 = v3_sub(p, a);
+    Vec3 e1 = v3_sub(c, b), p1 = v3_sub(p, b);
+    Vec3 e2 = v3_sub(a, c), p2 = v3_sub(p, c);
+    float eps = -0.35f;
+    if (v3_dot(v3_cross(e0, p0), n) < eps) return 0;
+    if (v3_dot(v3_cross(e1, p1), n) < eps) return 0;
+    if (v3_dot(v3_cross(e2, p2), n) < eps) return 0;
     return 1;
 }
 
-static void draw_line_2d(float x0, float y0, float x1, float y1, int z, u64 col) {
-    if (x0 < -400.0f || x0 > 1200.0f || x1 < -400.0f || x1 > 1200.0f) return;
-    if (y0 < -400.0f || y0 > 1000.0f || y1 < -400.0f || y1 > 1000.0f) return;
-    gsKit_prim_line(gs, x0, y0, x1, y1, z, col);
+static int point_near_surf_face(Vec3 p, const SurfFace *f) {
+    Vec3 q = v3_sub(p, v3_scale(f->normal, point_dist_face(p, f)));
+    Vec3 n1 = v3_cross(v3_sub(f->b, f->a), v3_sub(f->c, f->a));
+    if (v3_dot(n1, f->normal) < 0.0f) n1 = v3_scale(n1, -1.0f);
+    if (point_near_tri(q, f->a, f->b, f->c, n1)) return 1;
+    if (point_near_tri(q, f->a, f->c, f->d, n1)) return 1;
+    return 0;
 }
 
-static void draw_tri_3d(V3 a, V3 b, V3 c, float near_z, int zbuf, u64 col, unsigned char edges) {
-    float x0, y0, x1, y1, x2, y2;
-    if (!project_pt(a, near_z, &x0, &y0) || !project_pt(b, near_z, &x1, &y1) || !project_pt(c, near_z, &x2, &y2)) return;
-    if (g_mode != RENDER_WIREFRAME) gsKit_prim_triangle(gs, x0, y0, x1, y1, x2, y2, zbuf, col);
-    if (g_mode == RENDER_WIREFRAME || (g_mode == RENDER_XRAY && edges)) {
-        u64 ecol = (g_mode == RENDER_WIREFRAME) ? make_rgba(80, 255, 140, 0x80) : make_rgba(20, 30, 25, 0x80);
-        draw_line_2d(x0, y0, x1, y1, zbuf + 1, ecol);
-        draw_line_2d(x1, y1, x2, y2, zbuf + 1, ecol);
-        draw_line_2d(x2, y2, x0, y0, zbuf + 1, ecol);
+typedef struct {
+    Vec3  pos;
+    Vec3  prev_pos;
+    Vec3  render_pos;
+    Vec3  vel;
+    float yaw, yaw_target, yaw_lag;
+    float pitch, pitch_target;
+    float bank;
+    float accum;
+    int   grounded;
+    int   on_ramp;
+    float slash_t;
+    float inspect_t;
+    float respawn_flash;
+} Player;
+
+static void reset_player(Player *p) {
+    p->pos = v3(0.0f, 46.2f, 2.0f);
+    p->prev_pos = p->pos;
+    p->render_pos = p->pos;
+    p->vel = v3(0.0f, 0.0f, 0.0f);
+    p->yaw = 0.0f;
+    p->yaw_target = 0.0f;
+    p->yaw_lag = 0.0f;
+    p->pitch = -0.22f;
+    p->pitch_target = -0.22f;
+    p->bank = 0.0f;
+    p->accum = 0.0f;
+    p->grounded = 1;
+    p->on_ramp = 0;
+    p->slash_t = 0.0f;
+    p->inspect_t = 0.0f;
+    p->respawn_flash = 0.70f;
+}
+
+static void pm_step_100hz(Player *p, const PadInput *in, float dt) {
+    Vec3 fwd   = v3(sinf(p->yaw), 0.0f, cosf(p->yaw));
+    Vec3 right = v3(cosf(p->yaw), 0.0f, -sinf(p->yaw));
+    float move_f = -in->ly;
+    float move_s =  in->lx;
+    if (in->held & PAD_UP)   move_f += 1.0f;
+    if (in->held & PAD_DOWN) move_f -= 1.0f;
+
+    Vec3 wishvel = v3_add(v3_scale(fwd, move_f), v3_scale(right, move_s));
+    float wishmag = sqrtf(v3_dot(wishvel, wishvel));
+    Vec3 wishdir = wishmag > 0.001f ? v3_scale(wishvel, 1.0f / wishmag) : v3(0.0f, 0.0f, 0.0f);
+    float wishspeed = clampf(wishmag, 0.0f, 1.0f) * HL_MAXSPEED;
+
+    /* PM_StartGravity (mitad de gravedad antes del movimiento!) */
+    p->vel.y -= HL_GRAVITY * 0.5f * dt;
+
+    if (p->grounded) {
+        p->vel = pm_friction(p->vel, dt);
+        float addspeed = wishspeed - v3_dot(p->vel, wishdir);
+        if (addspeed > 0.0f) {
+            float acc = HL_GROUND_ACCEL * wishspeed * dt;
+            if (acc > addspeed) acc = addspeed;
+            p->vel = v3_add(p->vel, v3_scale(wishdir, acc));
+        }
+        /* Mantener X presionado = auto-bhop suave CS 1.6 */
+        if (in->held & PAD_CROSS) {
+            p->vel.y = HL_JUMP_SPEED;
+            p->grounded = 0;
+        }
+    } else if (wishmag > 0.001f) {
+        /* sv_airaccelerate 100 sin friccion */
+        p->vel = pm_air_accelerate(p->vel, wishdir, wishspeed, HL_AIR_ACCEL, dt);
     }
-}
 
-static void sort_tris(SortedTri *arr, int n) {
-    for (int gap = n / 2; gap > 0; gap /= 2) {
-        for (int i = gap; i < n; i++) {
-            SortedTri tmp = arr[i];
-            int j = i;
-            while (j >= gap && arr[j - gap].depth < tmp.depth) { arr[j] = arr[j - gap]; j -= gap; }
-            arr[j] = tmp;
+    float spd = sqrtf(v3_dot(p->vel, p->vel));
+    if (spd > 135.0f) p->vel = v3_scale(p->vel, 135.0f / spd);
+
+    /* PM_FlyMove con hasta 4 planos de colision + crease slide */
+    Vec3 planes[MAX_BUMP_PLANES];
+    int num_planes = 0;
+    p->grounded = 0;
+    p->on_ramp = 0;
+    float target_bank = 0.0f;
+
+    p->pos = v3_add(p->pos, v3_scale(p->vel, dt));
+
+    /* Plataforma inicial */
+    if (p->pos.z >= -6.5f && p->pos.z <= 8.5f && fabsf(p->pos.x) <= 6.8f &&
+        p->pos.y <= 46.2f && p->pos.y >= 42.0f && p->vel.y <= 0.0f) {
+        p->pos.y = 46.2f;
+        p->vel.y = 0.0f;
+        p->grounded = 1;
+        planes[num_planes++] = v3(0.0f, 1.0f, 0.0f);
+    }
+
+    /* Resolver todas las caras de las rampas curvas sin enganches */
+    for (int i = 0; i < g_surf_face_count; i++) {
+        const SurfFace *f = &g_surf_faces[i];
+        if (p->pos.x < f->min_x - PLAYER_RADIUS || p->pos.x > f->max_x + PLAYER_RADIUS) continue;
+        if (p->pos.y < f->min_y - PLAYER_RADIUS || p->pos.y > f->max_y + PLAYER_RADIUS) continue;
+        if (p->pos.z < f->min_z - PLAYER_RADIUS || p->pos.z > f->max_z + PLAYER_RADIUS) continue;
+
+        float d = point_dist_face(p->pos, f);
+        if (d < PLAYER_RADIUS && d > -1.8f && point_near_surf_face(p->pos, f)) {
+            p->pos = v3_add(p->pos, v3_scale(f->normal, PLAYER_RADIUS - d));
+            if (f->normal.y < HL_SURF_MAX_NY) {
+                p->on_ramp = 1;
+                p->grounded = 0;
+                target_bank = -f->side_sign * 0.28f;
+            } else {
+                p->grounded = 1;
+            }
+            if (num_planes < MAX_BUMP_PLANES) {
+                planes[num_planes++] = f->normal;
+            }
         }
     }
-}
 
-static void render_flat_ground(void) {
-    float step = (ARENA * 2.0f) / (float)GROUND_CELLS;
-    for (int gz = 0; gz < GROUND_CELLS; gz++) {
-        float z0 = -ARENA + (float)gz * step, z1 = z0 + step;
-        for (int gx = 0; gx < GROUND_CELLS; gx++) {
-            float x0 = -ARENA + (float)gx * step, x1 = x0 + step;
-            V3 v0 = world_to_view((V3){ x0, 0.0f, z0 }), v1 = world_to_view((V3){ x1, 0.0f, z0 });
-            V3 v2 = world_to_view((V3){ x1, 0.0f, z1 }), v3 = world_to_view((V3){ x0, 0.0f, z1 });
-            if (v0.z <= NEAR_Z && v1.z <= NEAR_Z && v2.z <= NEAR_Z && v3.z <= NEAR_Z) continue;
-            float cx = 0.5f * (x0 + x1) - cam_x, cz = 0.5f * (z0 + z1) - cam_z;
-            int chk = ((gx + gz) & 1);
-            u64 col = apply_fog_color(chk ? GROUND_R : GROUND_R - 8, chk ? GROUND_G : GROUND_G - 10, chk ? GROUND_B : GROUND_B - 8, sqrtf(cx * cx + cz * cz));
-            draw_tri_3d(v0, v1, v2, NEAR_Z, 1, col, 1);
-            draw_tri_3d(v0, v2, v3, NEAR_Z, 1, col, 1);
+    /* Resolver velocidad contra todos los planos tocados (incluye aristas de 2 planos!) */
+    if (num_planes == 1) {
+        if (v3_dot(p->vel, planes[0]) < 0.0f) {
+            float ob = (planes[0].y < HL_SURF_MAX_NY) ? HL_OVERCLIP : 1.0f;
+            p->vel = pm_clip_velocity(p->vel, planes[0], ob);
+        }
+    } else if (num_planes >= 2) {
+        Vec3 orig = p->vel;
+        int ok = 0;
+        for (int i = 0; i < num_planes; i++) {
+            float ob = (planes[i].y < HL_SURF_MAX_NY) ? HL_OVERCLIP : 1.0f;
+            p->vel = pm_clip_velocity(orig, planes[i], ob);
+            int all_ok = 1;
+            for (int j = 0; j < num_planes; j++) {
+                if (j != i && v3_dot(p->vel, planes[j]) < 0.0f) { all_ok = 0; break; }
+            }
+            if (all_ok) { ok = 1; break; }
+        }
+        if (!ok) {
+            /* Deslizar suavemente por la arista (cross product GoldSrc) */
+            Vec3 dir = v3_norm(v3_cross(planes[0], planes[1]));
+            float proj = v3_dot(dir, orig);
+            p->vel = v3_scale(dir, proj);
         }
     }
-}
 
-static void push_vm_tri(V3 a, V3 b, V3 c, u64 col, unsigned char edges, int *count) {
-    if (*count >= MAX_VM_TRI) return;
-    SortedTri *st = &g_vm_sorted[(*count)++];
-    st->a = a; st->b = b; st->c = c;
-    st->depth = (a.z + b.z + c.z) * 0.3333f;
-    st->color = col; st->edges = edges;
-}
+    /* PM_FinishGravity (segunda mitad de gravedad despues de moverse!) */
+    p->vel.y -= HL_GRAVITY * 0.5f * dt;
 
-static V3 xform_box_pt(float x, float y, float z, V3 pos, V3 rot) {
-    V3 p = { x, y, z };
-    V3 r = rot_euler(p, rot.x, rot.y, rot.z);
-    r.x += pos.x; r.y += pos.y; r.z += pos.z;
-    return r;
-}
+    p->bank += (target_bank - p->bank) * 8.0f * dt;
 
-static void add_box_to_vm(const WeaponBox *bx, V3 pos, V3 rot, int *count) {
-    V3 c0 = xform_box_pt(bx->x0, bx->y0, bx->z0, pos, rot);
-    V3 c1 = xform_box_pt(bx->x1, bx->y0, bx->z0, pos, rot);
-    V3 c2 = xform_box_pt(bx->x1, bx->y1, bx->z0, pos, rot);
-    V3 c3 = xform_box_pt(bx->x0, bx->y1, bx->z0, pos, rot);
-    V3 c4 = xform_box_pt(bx->x0, bx->y0, bx->z1, pos, rot);
-    V3 c5 = xform_box_pt(bx->x1, bx->y0, bx->z1, pos, rot);
-    V3 c6 = xform_box_pt(bx->x1, bx->y1, bx->z1, pos, rot);
-    V3 c7 = xform_box_pt(bx->x0, bx->y1, bx->z1, pos, rot);
-    u64 col = make_rgba(bx->cr, bx->cg, bx->cb, 0x80);
-    push_vm_tri(c0, c1, c2, col, 1, count); push_vm_tri(c0, c2, c3, col, 1, count);
-    push_vm_tri(c5, c4, c7, col, 1, count); push_vm_tri(c5, c7, c6, col, 1, count);
-    push_vm_tri(c4, c0, c3, col, 1, count); push_vm_tri(c4, c3, c7, col, 1, count);
-    push_vm_tri(c1, c5, c6, col, 1, count); push_vm_tri(c1, c6, c2, col, 1, count);
-    push_vm_tri(c3, c2, c6, col, 1, count); push_vm_tri(c3, c6, c7, col, 1, count);
-    push_vm_tri(c4, c5, c1, col, 1, count); push_vm_tri(c4, c1, c0, col, 1, count);
-}
-
-static void render_viewmodel_ak47(void) {
-    float bob_x = sinf(move_time * 8.0f) * 0.008f * clampf(move_spd / MAX_SPD, 0.0f, 1.0f);
-    float bob_y = fabsf(cosf(move_time * 8.0f)) * 0.007f * clampf(move_spd / MAX_SPD, 0.0f, 1.0f);
-    V3 vm_pos = { 0.18f + bob_x, -0.17f - bob_y - w_equip * 0.25f, 0.44f - recoil_kick * 0.055f };
-    V3 vm_rot = { -recoil_kick * 0.18f, 0.03f, 0.0f };
-
-    if (w_anim == ANIM_RELOAD) {
-        float t = sinf((w_time / w_dur) * 3.14159f);
-        vm_rot.z += t * 0.55f; vm_rot.x -= t * 0.35f; vm_pos.y -= t * 0.06f;
-    } else if (w_anim == ANIM_INSPECT) {
-        float t = sinf((w_time / w_dur) * 3.14159f);
-        vm_rot.y += t * 0.85f; vm_rot.z -= t * 0.40f;
-    }
-
-    int count = 0;
-    if (g_ak_loaded && g_ak_ntris > 0) {
-        for (int i = 0; i < g_ak_ntris; i++) {
-            if (count >= MAX_VM_TRI) break;
-            V3 a = rot_euler(g_ak_tris[i].a, vm_rot.x, vm_rot.y, vm_rot.z);
-            V3 b = rot_euler(g_ak_tris[i].b, vm_rot.x, vm_rot.y, vm_rot.z);
-            V3 c = rot_euler(g_ak_tris[i].c, vm_rot.x, vm_rot.y, vm_rot.z);
-            a.x += vm_pos.x; a.y += vm_pos.y; a.z += vm_pos.z;
-            b.x += vm_pos.x; b.y += vm_pos.y; b.z += vm_pos.z;
-            c.x += vm_pos.x; c.y += vm_pos.y; c.z += vm_pos.z;
-            if (a.z <= VM_NEAR_Z && b.z <= VM_NEAR_Z && c.z <= VM_NEAR_Z) continue;
-            push_vm_tri(a, b, c, make_rgba(g_ak_tris[i].cr, g_ak_tris[i].cg, g_ak_tris[i].cb, 0x80), 0, &count);
-        }
-    } else {
-        for (int i = 0; i < 5; i++) add_box_to_vm(&g_ak_fallback[i], vm_pos, vm_rot, &count);
-    }
-
-    sort_tris(g_vm_sorted, count);
-    for (int i = 0; i < count; i++) {
-        draw_tri_3d(g_vm_sorted[i].a, g_vm_sorted[i].b, g_vm_sorted[i].c, VM_NEAR_Z, 200, g_vm_sorted[i].color, g_vm_sorted[i].edges);
-    }
-
-    if (muzzle_flash > 0.0f) {
-        float fx = (float)gs->Width * 0.5f + 85.0f, fy = (float)gs->Height * 0.5f + 42.0f, r = 18.0f * muzzle_flash;
-        u64 fcol = make_rgba(255, 220, 90, 0x80);
-        gsKit_prim_triangle(gs, fx - r, fy, fx + r, fy, fx, fy - r * 1.4f, 210, fcol);
-        gsKit_prim_triangle(gs, fx - r, fy, fx + r, fy, fx, fy + r * 1.4f, 210, fcol);
+    /* Meta o caida al vacio -> Respawn inmediato */
+    int hit_goal = (p->pos.z >= 618.0f && p->pos.z <= 654.0f &&
+                    fabsf(p->pos.x) <= 18.0f && p->pos.y <= -148.0f && p->pos.y >= -160.0f);
+    if (hit_goal || p->pos.y < -195.0f || p->pos.z > 670.0f) {
+        reset_player(p);
     }
 }
 
-static void reset_enemy(void) {
-    g_enemy.x = ENEMY_SPAWN_X; g_enemy.z = ENEMY_SPAWN_Z; g_enemy.yaw = 3.14159f;
-    g_enemy.hp = 100; g_enemy.alive = 1; g_enemy.respawn_timer = 0.0f;
-    g_enemy.hit_flash = 0.0f; g_enemy.strafe_phase = 0.0f; g_enemy.walk_phase = 0.0f;
-}
+static void update_player(Player *p, const PadInput *in, float dt, float time_s) {
+    (void)time_s;
+    if (p->respawn_flash > 0.0f) {
+        p->respawn_flash -= dt * 2.2f;
+        if (p->respawn_flash < 0.0f) p->respawn_flash = 0.0f;
+    }
 
-static void update_enemy(void) {
-    if (!g_enemy.alive) {
-        g_enemy.respawn_timer -= DT;
-        if (g_enemy.respawn_timer <= 0.0f) reset_enemy();
+    /* Animaciones suaves del Karambit */
+    if ((in->pressed & (PAD_R1 | PAD_SQUARE)) && p->slash_t <= 0.01f) p->slash_t = 1.0f;
+    if ((in->pressed & (PAD_TRIANGLE | PAD_L1)) && p->inspect_t <= 0.01f) p->inspect_t = 1.0f;
+    if (p->slash_t > 0.0f) { p->slash_t -= dt * 3.1f; if (p->slash_t < 0.0f) p->slash_t = 0.0f; }
+    if (p->inspect_t > 0.0f) { p->inspect_t -= dt * 0.72f; if (p->inspect_t < 0.0f) p->inspect_t = 0.0f; }
+
+    if (in->pressed & PAD_SELECT) {
+        reset_player(p);
         return;
     }
-    if (g_enemy.hit_flash > 0.0f) g_enemy.hit_flash = clampf(g_enemy.hit_flash - DT * 5.0f, 0.0f, 1.0f);
-    g_enemy.strafe_phase += DT * 1.6f; g_enemy.walk_phase += DT * 7.0f;
-    g_enemy.x = ENEMY_SPAWN_X + sinf(g_enemy.strafe_phase) * 4.5f;
-    g_enemy.yaw = atan2f(cam_x - g_enemy.x, cam_z - g_enemy.z);
+
+    /* Camara sedosa con suavizado de entrada DualShock 2 */
+    p->yaw_target   += in->rx * 2.55f * dt;
+    p->pitch_target  = clampf(p->pitch_target - in->ry * 1.85f * dt, -1.25f, 1.25f);
+    if (in->held & PAD_LEFT)  p->yaw_target -= 2.2f * dt;
+    if (in->held & PAD_RIGHT) p->yaw_target += 2.2f * dt;
+
+    float prev_yaw = p->yaw;
+    float cam_k = clampf(16.0f * dt, 0.0f, 1.0f);
+    p->yaw   += (p->yaw_target - p->yaw) * cam_k;
+    p->pitch += (p->pitch_target - p->pitch) * cam_k;
+    float yaw_rate = (p->yaw - prev_yaw) / (dt > 0.0001f ? dt : 0.016f);
+    p->yaw_lag += (yaw_rate - p->yaw_lag) * clampf(10.0f * dt, 0.0f, 1.0f);
+
+    /* Acumulador fijo de 100 Hz (sin micro-tirones) */
+    p->accum += dt;
+    if (p->accum > 0.06f) p->accum = 0.06f;
+    while (p->accum >= HL_FIXED_DT) {
+        p->prev_pos = p->pos;
+        pm_step_100hz(p, in, HL_FIXED_DT);
+        p->accum -= HL_FIXED_DT;
+    }
+    float alpha = p->accum / HL_FIXED_DT;
+    p->render_pos = v3(
+        p->prev_pos.x + (p->pos.x - p->prev_pos.x) * alpha,
+        p->prev_pos.y + (p->pos.y - p->prev_pos.y) * alpha,
+        p->prev_pos.z + (p->pos.z - p->prev_pos.z) * alpha
+    );
 }
 
-static V3 enemy_pt_view(float lx, float ly, float lz, float cy, float sy) {
-    V3 w = { g_enemy.x + lx * cy + lz * sy, ly, g_enemy.z - lx * sy + lz * cy };
-    return world_to_view(w);
-}
+/* ============================================================================
+ * Render de un frame completo a 60 FPS
+ * ============================================================================ */
+static qword_t *render_scene(qword_t *q, const Player *p, float time_s) {
+    /* 1. Pintar cielo surf + limpiar Z-Buffer completo a 0 */
+    q = emit_test(q, 1 /* ZTE */, 1 /* ALWAYS */);
+    q = emit_rect_2d(q, 0.0f, 0.0f, (float)SCREEN_W, (float)SCREEN_H * 0.56f,
+                     (ColorRGB){ 28,  78, 152}, (ColorRGB){132, 194, 236}, 0x80, 0);
+    q = emit_rect_2d(q, 0.0f, (float)SCREEN_H * 0.56f, (float)SCREEN_W, (float)SCREEN_H * 0.44f,
+                     (ColorRGB){132, 194, 236}, (ColorRGB){ 62, 108, 154}, 0x80, 0);
+    q = flush_batch(q, 0);
 
-static void push_enemy_quad(V3 a, V3 b, V3 c, V3 d, u64 col) {
-    if (g_enemy_nfaces >= MAX_ENEMY_FACES) return;
-    WorldFace *wf = &g_enemy_faces[g_enemy_nfaces++];
-    wf->v0 = a; wf->v1 = b; wf->v2 = c; wf->v3 = d;
-    wf->depth = (a.z + b.z + c.z + d.z) * 0.25f;
-    wf->color = col; wf->edges = 1;
-}
+    /* 2. Activar Z-Test GEQUAL para el mundo 3D */
+    q = emit_test(q, 1 /* ZTE */, 2 /* GEQUAL */);
 
-static void render_enemy(void) {
-    if (!g_enemy.alive) return;
-    g_enemy_nfaces = 0;
-    float cy = cosf(g_enemy.yaw), sy = sinf(g_enemy.yaw);
-    float leg_swing = sinf(g_enemy.walk_phase) * 0.14f;
+    Vec3 sun_dir = v3_norm(v3(0.45f, 0.80f, -0.38f));
 
-    for (int p = 0; p < 7; p++) {
-        const EnemyPart *ep = &g_enemy_parts[p];
-        float z_off = (ep->group == 2) ? leg_swing : ((ep->group == 3) ? -leg_swing : 0.0f);
-        V3 v0 = enemy_pt_view(ep->x0, ep->y0, ep->z0 + z_off, cy, sy);
-        V3 v1 = enemy_pt_view(ep->x1, ep->y0, ep->z0 + z_off, cy, sy);
-        V3 v2 = enemy_pt_view(ep->x1, ep->y1, ep->z0 + z_off, cy, sy);
-        V3 v3 = enemy_pt_view(ep->x0, ep->y1, ep->z0 + z_off, cy, sy);
-        V3 v4 = enemy_pt_view(ep->x0, ep->y0, ep->z1 + z_off, cy, sy);
-        V3 v5 = enemy_pt_view(ep->x1, ep->y0, ep->z1 + z_off, cy, sy);
-        V3 v6 = enemy_pt_view(ep->x1, ep->y1, ep->z1 + z_off, cy, sy);
-        V3 v7 = enemy_pt_view(ep->x0, ep->y1, ep->z1 + z_off, cy, sy);
+    for (int i = 0; i < g_world_tri_count; i++) {
+        const Tri3D *tri = &g_world_tris[i];
 
-        unsigned char r = ep->cr, g = ep->cg, b = ep->cb;
-        if (g_enemy.hit_flash > 0.0f) {
-            r = clamp_u8((int)r + (int)(160.0f * g_enemy.hit_flash));
-            g = clamp_u8((int)g - (int)(50.0f * g_enemy.hit_flash));
-            b = clamp_u8((int)b - (int)(50.0f * g_enemy.hit_flash));
+        Vec3 c0 = v3_rot_z(v3_rot_x(v3_rot_y(v3_sub(tri->v0, p->render_pos), -p->yaw), -p->pitch), -p->bank * 0.35f);
+        Vec3 c1 = v3_rot_z(v3_rot_x(v3_rot_y(v3_sub(tri->v1, p->render_pos), -p->yaw), -p->pitch), -p->bank * 0.35f);
+        Vec3 c2 = v3_rot_z(v3_rot_x(v3_rot_y(v3_sub(tri->v2, p->render_pos), -p->yaw), -p->pitch), -p->bank * 0.35f);
+
+        if (c0.z < NEAR_CLIP && c1.z < NEAR_CLIP && c2.z < NEAR_CLIP) continue;
+        if (c0.z > FAR_CLIP && c1.z > FAR_CLIP && c2.z > FAR_CLIP) continue;
+
+        float shade = 1.0f;
+        if (!tri->emissive) {
+            Vec3 n = v3_norm(v3_cross(v3_sub(tri->v1, tri->v0), v3_sub(tri->v2, tri->v0)));
+            float ndl = v3_dot(n, sun_dir);
+            if (ndl < 0.0f) ndl = 0.0f;
+            shade = 0.45f + 0.55f * ndl;
         }
-        u64 col = make_rgba(r, g, b, 0x80);
-        push_enemy_quad(v0, v1, v2, v3, col);
-        push_enemy_quad(v5, v4, v7, v6, col);
+        q = emit_cam_tri(q, c0, c1, c2, tri->c, shade, 0, 1);
+    }
+
+    float speed = sqrtf(p->vel.x * p->vel.x + p->vel.y * p->vel.y + p->vel.z * p->vel.z);
+
+    /* 3. Karambit CS2 flotando sin manos (en banda Z delantera) */
+    q = render_knife_and_hands(q, time_s, speed, p->bank, p->yaw_lag, p->slash_t, p->inspect_t);
+    q = flush_batch(q, 0);
+
+    /* 4. HUD minimalista CS 1.6 (mira verde + barra de velocidad) */
+    q = emit_test(q, 1, 1 /* ALWAYS */);
+    ColorRGB ch_c = { 76, 255, 118 };
+    float cx = HALF_W, cy = HALF_H;
+    q = emit_rect_2d(q, cx - 9, cy - 1, 6, 2, ch_c, ch_c, 0x80, 0x00FFFFFFU);
+    q = emit_rect_2d(q, cx + 3, cy - 1, 6, 2, ch_c, ch_c, 0x80, 0x00FFFFFFU);
+    q = emit_rect_2d(q, cx - 1, cy - 9, 2, 6, ch_c, ch_c, 0x80, 0x00FFFFFFU);
+    q = emit_rect_2d(q, cx - 1, cy + 3, 2, 6, ch_c, ch_c, 0x80, 0x00FFFFFFU);
+
+    /* Barra inferior de velocidad surf + indicador de contacto surf */
+    float bar_w = clampf(speed * 1.9f, 4.0f, 180.0f);
+    ColorRGB bg_bar = { 18, 24, 34 };
+    ColorRGB fg_bar = p->on_ramp ? (ColorRGB){ 56, 189, 248 } : (ColorRGB){ 245, 158, 11 };
+    ColorRGB pad_c  = g_pad_ready ? (ColorRGB){ 76, 255, 118 } : (ColorRGB){ 245, 158, 11 };
+    q = emit_rect_2d(q, HALF_W - 92, SCREEN_H - 36, 184, 8, bg_bar, bg_bar, 0x80, 0x00FFFFFFU);
+    q = emit_rect_2d(q, HALF_W - 90, SCREEN_H - 34, bar_w, 4, fg_bar, (ColorRGB){252, 211, 77}, 0x80, 0x00FFFFFFU);
+    q = emit_rect_2d(q, HALF_W - 102, SCREEN_H - 35, 6, 6, pad_c, pad_c, 0x80, 0x00FFFFFFU);
+
+    /* Flash suave en borde superior al hacer respawn */
+    if (p->respawn_flash > 0.05f) {
+        ColorRGB rf = { 245, 158, 11 };
+        float fh = 8.0f * p->respawn_flash;
+        q = emit_rect_2d(q, 0.0f, 0.0f, (float)SCREEN_W, fh, rf, rf, 0x80, 0x00FFFFFFU);
+    }
+
+    q = flush_batch(q, 0);
+    return q;
+}
+
+/* ============================================================================
+ * main() - Inicializacion GS, VRAM, DMA, DualShock 2 y bucle 60 FPS
+ * ============================================================================ */
+int main(int argc, char *argv[]) {
+    (void)argc;
+    (void)argv;
+
+    SifInitRpc(0);
+    dma_channel_initialize(DMA_CHANNEL_GIF, NULL, 0);
+    dma_channel_fast_waits(DMA_CHANNEL_GIF);
+
+    int is_pal = (graph_get_region() == GRAPH_MODE_PAL);
+    SCREEN_W = 640;
+    SCREEN_H = is_pal ? 512 : 448;
+    HALF_W = (float)SCREEN_W * 0.5f;
+    HALF_H = (float)SCREEN_H * 0.5f;
+    OFF_X  = 2048.0f - HALF_W;
+    OFF_Y  = 2048.0f - HALF_H;
+    FOCAL  = is_pal ? 510.0f : 460.0f;
+
+    /* Doble framebuffer 32-bit + Z-buffer 24-bit en 4MB VRAM */
+    framebuffer_t fb[2];
+    for (int i = 0; i < 2; i++) {
+        fb[i].width   = SCREEN_W;
+        fb[i].height  = SCREEN_H;
+        fb[i].mask    = 0;
+        fb[i].psm     = GS_PSM_32;
+        fb[i].address = graph_vram_allocate(SCREEN_W, SCREEN_H, GS_PSM_32, GRAPH_ALIGN_PAGE);
+    }
+
+    zbuffer_t zb;
+    zb.enable  = DRAW_ENABLE;
+    zb.mask    = 0;
+    zb.method  = ZTEST_METHOD_GREATER_EQUAL;
+    zb.zsm     = GS_PSMZ_24;
+    zb.address = graph_vram_allocate(SCREEN_W, SCREEN_H, GS_PSMZ_24, GRAPH_ALIGN_PAGE);
+
+    packet_t *packets[2];
+    packets[0] = packet_init(PACKET_QWORDS, PACKET_NORMAL);
+    packets[1] = packet_init(PACKET_QWORDS, PACKET_NORMAL);
+
+    graph_initialize(fb[0].address, SCREEN_W, SCREEN_H, GS_PSM_32, 0, 0);
+    graph_set_framebuffer_filtered(fb[0].address, SCREEN_W, GS_PSM_32, 0, 0);
+    graph_enable_output();
+
+    init_ps2_pad();
+    build_surf_world();
+
+    Player player;
+    reset_player(&player); /* 100% motor real CS 1.6 GoldSrc desde el primer frame */
+
+    float dt = is_pal ? (1.0f / 50.0f) : (1.0f / 60.0f);
+    float time_s = 0.0f;
+    int cur = 0;
+
+    for (;;) {
+        PadInput pad;
+        poll_ps2_pad(&pad);
+        update_player(&player, &pad, dt, time_s);
+        time_s += dt;
+
+        packet_t *pkt = packets[cur];
+        qword_t *q = pkt->data;
+
+        q = draw_setup_environment(q, 0, &fb[cur], &zb);
+        q = render_scene(q, &player, time_s);
+        q = draw_finish(q);
+
+        /* Enviar frame por DMA al GIF */
+        dma_channel_wait(DMA_CHANNEL_GIF, 0);
+        dma_channel_send_normal(DMA_CHANNEL_GIF, pkt->data, (int)(q - pkt->data), 0, 0);
+        draw_wait_finish();
+
+        /* Sincronizacion vertical clavada (60 Hz NTSC / 50 Hz PAL) */
+        graph_wait_vsync();
+        graph_set_framebuffer_filtered(fb[cur].address, SCREEN_W, GS_PSM_32, 0, 0);
+
+        cur ^= 1;
+    }
+
+    packet_free(packets[0]);
+    packet_free(packets[1]);
+    SleepThread();
+    return 0;
+}
