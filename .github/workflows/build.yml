@@ -1,0 +1,17 @@
+name: Compilar ELF PS2
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ps2dev/ps2dev:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar proyecto
+        run: make clean && make
+      - name: Subir ELF compilado
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs_ps2_build
+          path: cs_ps2.elf
